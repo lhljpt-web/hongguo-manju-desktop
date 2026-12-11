@@ -3,6 +3,12 @@ import {open,stat} from 'node:fs/promises';
 import {spawn} from 'node:child_process';
 import {AppError} from './errors';
 
+export function matchesEncodedDuration(actual: number, expected: number): boolean {
+ // Source metadata and FFmpeg's final media timestamp can differ slightly.
+ const tolerance = Math.max(1, Math.min(2, expected * 0.02));
+ return actual > 0 && Math.abs(actual - expected) < tolerance;
+}
+
 // undefined means more prefix bytes are needed; only a front, complete moov is accepted.
 export function streamableMp4(bytes:Buffer):boolean|undefined{
  let offset=0;
@@ -53,7 +59,7 @@ export class ProgressiveEncoder{
    const finish=(success:boolean)=>{if(this.stopped)return;this.stopped=true;clearInterval(poll);clearTimeout(timeout);signal.removeEventListener('abort',abort);const error=new AppError(signal.aborted?'CANCELLED':'MEDIA_DECODE',signal.aborted?'播放准备已取消':'渐进视频处理未完成，将使用完整准备');if(!this.readyDone)this.readyReject(error);success?resolve():reject(error)};
    child.stdout?.on('data',data=>{progress+=data;if(progress.length>50000)progress=progress.slice(-25000);const time=Number([...progress.matchAll(/^out_time_us=(\d+)\r?\n/gm)].at(-1)?.[1])/1e6;if(Number.isFinite(time)){actual=time;report(Math.min(99,Math.floor(time/duration*100)))}void inspect()});
    child.stderr?.resume();child.stdin?.on('error',()=>{});
-   child.once('error',()=>finish(false));child.once('close',code=>finish(!signal.aborted&&code===0&&Math.abs(actual-duration)<1));
+   child.once('error',()=>finish(false));child.once('close',code=>finish(!signal.aborted&&code===0&&matchesEncodedDuration(actual,duration)));
   });void this.finished.catch(()=>{});
  }
  async write(bytes:Uint8Array){if(this.stopped||!this.child.stdin)throw new AppError('MEDIA_DECODE','渐进输入无法继续');await new Promise<void>((resolve,reject)=>{this.child.stdin!.write(bytes,error=>error?reject(new AppError('MEDIA_DECODE','渐进输入无法继续')):resolve())})}

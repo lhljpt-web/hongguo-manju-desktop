@@ -1,7 +1,7 @@
 import {encodingRateArgs} from './encoding-budget';
 import {randomUUID,createHash} from 'node:crypto';import {spawn} from 'node:child_process';import {mkdir,writeFile,readFile,stat,statfs,unlink,rename,readdir,open,copyFile} from 'node:fs/promises';import {createReadStream,constants} from 'node:fs';import {Readable} from 'node:stream';import path from 'node:path';
 import type {Resource,Playback,BufferState,CacheActivity,VideoQuality,CachePriority} from '../shared/types';import {AppError} from './errors';import {validId} from './library';
-import {downloadMedia} from './resumable-download';import {GrowingMedia,ProgressiveEncoder,streamableMp4} from './progressive';import {TransferLimiter} from './transfer-limits';import {Diagnostics} from './diagnostics';
+import {downloadMedia} from './resumable-download';import {GrowingMedia,ProgressiveEncoder,streamableMp4,matchesEncodedDuration} from './progressive';import {TransferLimiter} from './transfer-limits';import {Diagnostics} from './diagnostics';
 
 export function parseRange(header:string|null,size:number):{start:number;end:number;status:number}|null{
  if(!Number.isSafeInteger(size)||size<=0)return null;if(!header)return {start:0,end:size-1,status:200};
@@ -338,7 +338,7 @@ export class MediaCache {
    const cleanup=()=>{clearTimeout(timeout);signal.removeEventListener('abort',abort)};
    child.stdout.on('data',data=>{progress+=data;if(progress.length>50000)progress=progress.slice(-25000);const actual=Number([...progress.matchAll(/^out_time_us=(\d+)\r?\n/gm)].at(-1)?.[1])/1e6;if(Number.isFinite(actual))report(Math.max(0,Math.min(99,Math.floor(actual/duration*100))))});child.stderr.resume();
    child.once('error',()=>{cleanup();reject(signal.aborted?cancelled():new AppError('MEDIA_RUNTIME','媒体组件无法启动'))});
-   child.once('close',code=>{cleanup();const actual=Number([...progress.matchAll(/^out_time_us=(\d+)$/gm)].at(-1)?.[1])/1e6;signal.aborted?reject(cancelled()):code===0&&Math.abs(actual-duration)<1?resolve():reject(new AppError('MEDIA_DECODE','视频处理未完成，请重试当前集'))});
+   child.once('close',code=>{cleanup();const actual=Number([...progress.matchAll(/^out_time_us=(\d+)\r?$/gm)].at(-1)?.[1])/1e6;signal.aborted?reject(cancelled()):code===0&&matchesEncodedDuration(actual,duration)?resolve():reject(new AppError('MEDIA_DECODE','视频处理未完成，请重试当前集'))});
   });
  }
  async response(url:string,range:string|null):Promise<Response>{
