@@ -8,8 +8,8 @@ export function savePlaybackRate(value:number,storage?:Pick<Storage,'setItem'>):
  if(!PLAYBACK_RATES.includes(value))return false;
  try{(storage??globalThis.localStorage).setItem(RATE_KEY,String(value));return true}catch{return false}
 }
-export interface PlayerPreferences {volume:number;muted:boolean;autoNext:boolean;quality:VideoQuality}
-const defaults:PlayerPreferences={volume:0.8,muted:false,autoNext:true,quality:'auto'};
+export interface PlayerPreferences {volume:number;muted:boolean;autoNext:boolean;quality:VideoQuality;audioOutputId:string}
+const defaults:PlayerPreferences={volume:0.8,muted:false,autoNext:true,quality:'auto',audioOutputId:''};
 const qualities:VideoQuality[]=['1080p','720p','540p','480p','360p'];
 export function qualityChoices(available:string[]=[]):VideoQuality[]{return qualities.filter(value=>available.includes(value));}
 export function readPlayerPreferences(storage?:Pick<Storage,'getItem'>):PlayerPreferences{
@@ -18,6 +18,7 @@ export function readPlayerPreferences(storage?:Pick<Storage,'getItem'>):PlayerPr
  muted:typeof raw.muted==='boolean'?raw.muted:defaults.muted,
  autoNext:typeof raw.autoNext==='boolean'?raw.autoNext:defaults.autoNext,
  quality:raw.quality==='auto'||qualities.includes(raw.quality)?raw.quality:defaults.quality,
+ audioOutputId:typeof raw.audioOutputId==='string'?raw.audioOutputId:defaults.audioOutputId,
  };}catch{return {...defaults}}
 }
 export function savePlayerPreferences(value:PlayerPreferences,storage?:Pick<Storage,'setItem'>):boolean{

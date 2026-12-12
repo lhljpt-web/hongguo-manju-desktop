@@ -22,10 +22,11 @@ test('sleep deadline stops at boundary and terminal episode plan never reopens',
 });
 test('preferences validate each value and survive new players',()=>{
  const values=new Map<string,string>(); const storage={getItem:(k:string)=>values.get(k)??null,setItem:(k:string,v:string)=>{values.set(k,v)}};
- assert.deepEqual(readPlayerPreferences(storage),{volume:0.8,muted:false,autoNext:true,quality:'auto'});
- assert.equal(savePlayerPreferences({volume:0,muted:true,autoNext:false,quality:'720p'},storage),true);
- assert.deepEqual(readPlayerPreferences(storage),{volume:0,muted:true,autoNext:false,quality:'720p'});
+ assert.deepEqual(readPlayerPreferences(storage),{volume:0.8,muted:false,autoNext:true,quality:'auto',audioOutputId:''});
+ assert.equal(savePlayerPreferences({volume:0,muted:true,autoNext:false,quality:'720p',audioOutputId:'speakers'},storage),true);
+ assert.deepEqual(readPlayerPreferences(storage),{volume:0,muted:true,autoNext:false,quality:'720p',audioOutputId:'speakers'});
  values.set('hongguo.playerPreferences',JSON.stringify({volume:9,muted:'false',autoNext:0,quality:'4K'}));
- assert.deepEqual(readPlayerPreferences(storage),{volume:0.8,muted:false,autoNext:true,quality:'auto'});
+ assert.deepEqual(readPlayerPreferences(storage),{volume:0.8,muted:false,autoNext:true,quality:'auto',audioOutputId:''});
+ assert.equal(readPlayerPreferences({getItem:()=>JSON.stringify({volume:.4,audioOutputId:42})}).audioOutputId,'');
  assert.deepEqual(qualityChoices(['1080p','720p','720p','480p','unknown']),['1080p','720p','480p']);
 });

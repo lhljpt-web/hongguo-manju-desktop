@@ -356,3 +356,20 @@ test('缓存迁移校验并保留原文件，切换后旧播放地址可用，�
 test('兼容 H264 优先无损封装，封装失败回退兼容转码且只下载一次',async t=>{
  const f=await fixture(t,{failRemux:true});await f.media.prepare(ids[0]);assert.deepEqual(f.modes,['copy','libx264']);assert.equal(f.fetched.length,1);
 });
+
+test('播放页只预取下一集，关闭预取或到达末集时不回卷，整季任务仍可补齐',async t=>{
+ const f=await fixture(t,{concurrency:4});
+ f.media.setBufferWindow(ids,1);
+ await f.media.prepare(ids[0]);
+ await until(()=>f.media.bufferState().ready>=2);
+ assert.deepEqual(f.fetched,ids.slice(0,2));
+ assert.equal(f.media.bufferState().total,ids.length);
+ assert.equal(f.media.bufferState().nextId,ids[1]);
+ f.media.setBufferWindow([ids[11],...ids.slice(0,11)],0);
+ await f.media.prepare(ids[11]);
+ await tick();
+ assert.deepEqual(f.fetched,[ids[0],ids[1],ids[11]]);
+ f.media.setBackgroundGroups([{id:'7695386527160863999',ids,paused:false}]);
+ await until(()=>f.media.bufferState().status==='complete');
+ assert.equal(f.fetched.length,ids.length);
+});

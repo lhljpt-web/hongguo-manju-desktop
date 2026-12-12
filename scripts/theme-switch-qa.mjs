@@ -36,7 +36,7 @@ let app,page;
 const profile=path.join(output,`profile-${Date.now()}`);
 const shot=async name=>{const file=path.join(output,`${name}.png`);await page.screenshot({path:file});report.screenshots.push(file)};
 const themeName=theme=>({paper:'宣纸书卷',cinema:'午夜影院',neon:'流光',arcade:'像素放映厅'}[theme]);
-const openAppearance=async()=>{await page.getByRole('button',{name:/外观设置，当前/}).click();await page.getByRole('dialog',{name:'选择界面风格'}).waitFor()};
+const openAppearance=async()=>{await page.locator('.app-tools summary').click();await page.getByRole('button',{name:/外观设置，当前/}).click();await page.getByRole('dialog',{name:'选择界面风格'}).waitFor()};
 const chooseTheme=async theme=>{await openAppearance();await page.locator('.appearance-option').filter({hasText:themeName(theme)}).click();assert.equal(await page.evaluate(()=>document.documentElement.dataset.theme),theme);await page.waitForTimeout(320);await shot(`appearance-${theme}`);await page.getByRole('button',{name:'完成',exact:true}).click();await page.waitForTimeout(180)};
 const goHome=async()=>{
   if(await page.locator('.theme-rail').count())await page.locator('.theme-rail .rail-nav button').filter({hasText:'发现'}).click();

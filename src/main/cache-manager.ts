@@ -42,6 +42,10 @@ export class CacheManager {
   this.sync();
  }
  get closeToTray(){return this.value.closeToTray}
+ cachedSeries(id:string):Series|undefined{
+  const series=this.value.knownSeries.find(item=>item.id===id)??this.value.tasks.find(task=>task.series.id===id)?.series;
+  if(series&&this.media.stateFor(series.episodes.map(episode=>episode.id)).ready>0)return series;
+ }
  private sync(){this.media.setLimits({maxBytes:toBytes(this.value.limits.maxGiB,1024**3),bytesPerSecond:toBytes(this.value.limits.bandwidthMiB,1024**2)});this.media.setBackgroundGroups(this.value.tasks.map(task=>({id:task.series.id,ids:task.series.episodes.map(e=>e.id),paused:task.paused,priority:task.priority})));this.media.setConcurrency(this.value.concurrency)}
  private async save(value:Settings){const file=path.join(this.profile,'cache-settings.json');try{await writeFile(file+'.tmp',JSON.stringify(value),'utf8');await rename(file+'.tmp',file)}catch{throw new AppError('CACHE_SETTINGS','缓存任务保存失败，请检查磁盘空间及目录权限')}}
  private mutate(fn:(draft:Settings)=>void){const operation=this.pending.then(async()=>{const draft=structuredClone(this.value);fn(draft);await this.save(draft);this.value=draft;this.sync();return this.snapshot()});this.pending=operation.catch(()=>{});return operation}
@@ -51,7 +55,17 @@ export class CacheManager {
   return {directory:this.media.location,freeBytes,usedBytes:this.media.usedBytes,migrating:this.migrating,closeToTray:this.closeToTray,message:this.message,concurrency:this.value.concurrency,limits:{...this.value.limits},bytesPerSecond:this.media.downloadBytesPerSecond,tasks:this.listedTasks().map(task=>({...structuredClone(task),watched:this.watched(task,history),state:this.media.stateFor(task.series.episodes.map(e=>e.id))}))};
  }
  private listedTasks(){return [...this.value.tasks.map(task=>({...task,registered:true})),...this.value.knownSeries.filter(series=>{if(this.value.tasks.some(task=>task.series.id===series.id))return false;const ids=series.episodes.map(e=>e.id),state=this.media.stateFor(ids);return state.ready>0||(state.cachedBytes||0)>0||this.media.hasDeletionPending?.(ids)}).map(series=>({series,paused:true,createdAt:0,registered:false}))]}
- remember(series:Series){const clean=cleanSeries(series);return this.mutate(draft=>{draft.knownSeries=[...draft.knownSeries.filter(item=>item.id!==clean.id),clean].slice(-100)})}
+ remember(series:Series){
+  const clean=cleanSeries(series);
+  const operation=this.pending.then(async()=>{
+   const last=this.value.knownSeries.at(-1);
+   if(last?.id===clean.id&&last.title===clean.title&&last.cover===clean.cover&&last.episodes.length===clean.episodes.length&&
+    last.episodes.every((episode,index)=>episode.id===clean.episodes[index].id))return;
+   const next={...this.value,knownSeries:[...this.value.knownSeries.filter(item=>item.id!==clean.id),clean].slice(-100)};
+   await this.save(next);this.value=next;
+  });
+  this.pending=operation.catch(()=>{});return operation;
+ }
  add(series:Series){const clean=cleanSeries(series);return this.mutate(draft=>{const task=draft.tasks.find(task=>task.series.id===clean.id);if(task){task.series=clean;return}if(draft.tasks.length>=100)throw new AppError('CACHE_LIMIT','最多添加 100 部缓存作品，请先移除已不需要的任务');draft.tasks.push({series:clean,paused:false,createdAt:Date.now(),priority:'normal'})})}
  private watched(task:{series:Series},history:Map<string,Progress>){const last=task.series.episodes.at(-1),progress=history.get(task.series.id);return !!(last&&progress&&progress.episodeId===last.id&&progress.order===last.order&&progress.duration>0&&progress.time/progress.duration>=.95)}
  async action(id:string,action:'pause'|'resume'|'retry'|'remove'|'delete'){

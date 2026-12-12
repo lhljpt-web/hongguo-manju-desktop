@@ -58,3 +58,32 @@ test('已暴露渐进流失败后，普通接管等待完整补救结果，不�
 test('已暴露渐进流失败后，强制重试取消补救任务并拒绝其等待者，准备新地址',async t=>{
  const f=await failedExposedStream(t),adopted=f.media.prepare(ids[0]),cancelled=assert.rejects(adopted,{code:'CANCELLED'}),retried=f.media.prepare(ids[0],true);const result=await retried;await cancelled;assert.notEqual(result.url,f.initial.url);assert.equal(result.progressive,undefined);assert.equal(f.lookups,3);assert.equal(f.fetches,2);f.resumeFallback();assert.equal((await f.media.response(result.url,null)).status,200);
 });
+
+test('转码输入堵塞时下载仍能读完，释放后按顺序送入全部字节',async t=>{
+ const dir=await mkdtemp(path.join(tmpdir(),'manju-backpressure-'));
+ const first=Buffer.concat([box('ftyp'),box('moov'),Buffer.alloc(65536,1)]);
+ const rest=Buffer.alloc(128*1024,2);
+ const stdin=new PassThrough({highWaterMark:1024});
+ const received:Buffer[]=[];
+ t.mock.method(childProcess,'spawn',(_exe:string,args:string[])=>{
+  const child=Object.assign(new EventEmitter(),{stdin,stdout:new PassThrough(),stderr:new PassThrough(),kill(){
+   stdin.destroy();queueMicrotask(()=>child.emit('close',null));return true;
+  }});
+  stdin.on('finish',async()=>{await writeFile(args.at(-1)!,Buffer.alloc(500));child.stdout.write('out_time_us=1000000\n');child.emit('close',0)});
+  return child;
+ });
+ syncBuiltinESMExports();
+ t.mock.method(globalThis,'fetch',async()=>new Response(new ReadableStream({
+  start(controller){controller.enqueue(first);controller.enqueue(rest);controller.close()}
+ })));
+ const media=new MediaCache(dir,'fake',async id=>({episodeId:id,url:'https://example.com/video',size:first.length+rest.length,definition:'720p',duration:1,codec:'h264',encrypted:false}));
+ t.after(async()=>{stdin.resume();await media.close();t.mock.restoreAll();syncBuiltinESMExports();await rm(dir,{recursive:true,force:true})});
+ await media.init();
+ const playback=media.prepare(ids[0]);
+ for(let n=0;n<100&&media.usedBytes<first.length+rest.length;n++)await wait(10);
+ const downloaded=media.usedBytes;
+ stdin.on('data',chunk=>received.push(Buffer.from(chunk)));
+ await playback;
+ assert.equal(downloaded,first.length+rest.length);
+ assert.ok(Buffer.concat(received).equals(Buffer.concat([first,rest])));
+});

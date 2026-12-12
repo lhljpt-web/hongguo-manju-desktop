@@ -2,21 +2,21 @@
 
 Windows 上的第三方漫剧客户端。找剧、播放、缓存，接着上次的进度继续看。
 
-**[下载 0.1.10 正式版 · Windows x64](https://github.com/lhljpt-web/hongguo-manju-desktop/releases/download/v0.1.10/Hongguo-Manju-0.1.10-Windows-x64.exe)** · [发布说明与校验](https://github.com/lhljpt-web/hongguo-manju-desktop/releases/tag/v0.1.10) · [安装指南](docs/installation.md) · [反馈问题](https://github.com/lhljpt-web/hongguo-manju-desktop/issues)
+**[下载 0.1.11 正式版 · Windows x64](https://github.com/lhljpt-web/hongguo-manju-desktop/releases/download/v0.1.11/Hongguo-Manju-0.1.11-Windows-x64.exe)** · [发布说明与校验](https://github.com/lhljpt-web/hongguo-manju-desktop/releases/tag/v0.1.11) · [安装指南](docs/installation.md) · [反馈问题](https://github.com/lhljpt-web/hongguo-manju-desktop/issues)
 
 支持 Windows 10 / 11 x64。安装包自带运行组件，无需手机、模拟器或额外配置开发环境。
 
-0.1.10 修复少量转码时长偏差导致的缓存失败和提前结束。首次联网播放会准备本地匿名取源组件。[发布说明](docs/releases/v0.1.10.md)
+0.1.11 优先准备正在看的分集，支持边缓存边播。新版首页增加「随心选剧」，播放器增加跨作品播单、独立窗口和音频输出选择。[查看新版功能与使用方式](docs/releases/v0.1.11.md)
 
 > 本项目独立维护，与红果官方及其运营方无隶属或合作关系。作品、品牌和媒体资源归相应权利方所有。
 
 ## 主要功能
 
-- **找剧与收藏**：推荐、热播、新剧榜单，剧名搜索，分享链接导入，本机收藏与观看记录。
+- **找剧与收藏**：推荐、热播、新剧榜单，随心选剧，Ctrl + K 搜索，分享链接导入，本机收藏与观看记录。
 - **播放与续播**：来源提供的高清档位、倍速、音量、全屏、画中画，保存进度并在重开后继续观看。
 - **进度拖动**：向前、向后定位；目标尚未缓冲时保留选择，准备好后自动跳转，无需再次拖动。
-- **自动连播**：集间续播，确认唯一后续季时跨季衔接；没有后续季时展示相似题材。
-- **本地缓存**：当前集优先，后台多作品缓存，暂停、重试、断点续传、目录迁移、容量与速度设置。
+- **自动连播**：按集序播放，确认唯一后续季时可跨季衔接。也可把不同作品的指定分集加入播单，按自定顺序播放。
+- **本地缓存**：自动连播最多提前准备一集，整季缓存需手动开启，支持后台多作品缓存，暂停、重试、断点续传、目录迁移、容量与速度设置。
 - **四套外观**：宣纸书卷、午夜影院、流光、像素放映厅，切换后立即生效。
 - **按需更新**：发现正式新版时提示，确认后下载，保存进度后重启安装。
 

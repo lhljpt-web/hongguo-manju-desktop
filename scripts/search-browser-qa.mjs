@@ -2,11 +2,13 @@ import {spawn} from 'node:child_process';import {build} from 'esbuild';import {m
 const root=path.resolve(`outputs/search-browser-qa-${Date.now()}`);await mkdir(root,{recursive:true});
 const checks=async()=>{
  const events=[];
- const first=await globalThis.searchProvider.search('末世');
+ for(const query of ['重生','修仙']){
+ const first=await globalThis.searchProvider.search(query);
  if(!first.items.length||!first.hasMore)throw Error('missing first page');
- const next=await globalThis.searchProvider.search('末世',first.nextOffset);
+ const next=await globalThis.searchProvider.search(query,first.nextOffset);
  if(!next.items.length||JSON.stringify(first.items.map(w=>w.id))===JSON.stringify(next.items.map(w=>w.id)))throw Error('repeated page');
- events.push({name:'live-pagination',first:first.items.length,next:next.items.length});
+ events.push({name:'live-pagination',query,first:first.items.length,next:next.items.length});
+ }
  const target=await globalThis.searchProvider.search('到末世十年后竟然遇到四个尸王');
  if(!target.items.some(w=>w.id==='7695370827507698713'))throw Error('known work missing');
  events.push({name:'known-work',match:true});

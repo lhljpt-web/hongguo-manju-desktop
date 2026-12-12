@@ -42,6 +42,22 @@ test('cancel then reopen resumes the committed prefix with If-Range and ordered 
  assert.deepEqual(Object.keys(JSON.parse(metadata)).sort(),['bytes','etag','fingerprint','size','version']);
 });
 
+test('a small chunk can feed the player before a checkpoint, and cancellation commits its bytes', async t => {
+ const f = await fixture(t, (_req, res) => {
+  res.writeHead(200, {'ETag':'"v1"', 'Content-Length':data.length});
+  res.write(data.subarray(0, 4096));
+ });
+ const controller = new AbortController();
+ let checkpointDuringChunk: number | undefined;
+ await assert.rejects(downloadMedia({...f, signal:controller.signal, async onChunk() {
+  checkpointDuringChunk = JSON.parse(await readFile(f.metadataPath, 'utf8')).bytes;
+  controller.abort();
+ }}), {code:'CANCELLED'});
+ assert.equal(checkpointDuringChunk, 0);
+ assert.equal(JSON.parse(await readFile(f.metadataPath, 'utf8')).bytes, 4096);
+ assert.equal((await stat(f.path)).size, 4096);
+});
+
 test('a server ignoring Range truncates the input and restarts safely',async t=>{
  let requestCount=0;const f=await fixture(t,(_req,res)=>{requestCount++;res.writeHead(200,{'ETag':'"v1"','Content-Length':data.length});res.end(data)});
  await seed(f,500);await downloadMedia(f);assert.deepEqual(await readFile(f.path),data);assert.equal(requestCount,1);

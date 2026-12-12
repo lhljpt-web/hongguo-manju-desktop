@@ -58,7 +58,7 @@ test('cancelling a single request stops its helper without stopping the service'
 }));
 test('media cancellation reaches the actual SDK subprocess through provider and transport',async()=>fixture(`require('node:fs').writeFileSync(require('node:path').join(__dirname,'pid'),String(process.pid));setInterval(()=>{},1000)`,async(sdk,dir)=>{
  const provider=new ContentProvider(new Transport(new Signer('unused'),dir,sdk));
- const media=new MediaCache(path.join(dir,'media'),'unused',(id,quality,signal)=>provider.getResource(id,quality,signal));
+ const media=new MediaCache(path.join(dir,'media'),'unused',(id,quality,allowWebFallback,signal)=>provider.getResource(id,quality,allowWebFallback,signal));
  await media.init();
  try{
   const result=assert.rejects(media.prepare(VID),{code:'CANCELLED'});

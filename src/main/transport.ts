@@ -85,7 +85,7 @@ export class Transport implements ApiTransport {
    url.hostname=host;
    if(playback){const signed=signPlayback(url.origin+url.pathname,Object.fromEntries(url.searchParams));url=new URL(signed.url);Object.assign(headers,signed.headers)}
    let response:Response;
-   try{response=await fetch(url,{method:payload?'POST':'GET',headers:{...headers,...signatures},body:payload,signal:AbortSignal.timeout(25000)})}catch{throw new AppError('NETWORK','无法连接内容来源，请检查网络后重试')}
+   try{response=await fetch(url,{method:payload?'POST':'GET',headers:{...headers,...signatures},body:payload,signal:AbortSignal.timeout(playback?25_000:15_000)})}catch{throw new AppError('NETWORK','无法连接内容来源，请检查网络后重试')}
    if(!response.ok)throw new AppError('API_HTTP',`内容来源暂不可用（${response.status}）`);
    text=await response.text();if(text.trim())break;
   }

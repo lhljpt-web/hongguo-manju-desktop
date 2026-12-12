@@ -50,3 +50,10 @@ test('a completed lookup arriving after a manual restart or for another episode 
   assert.equal(await completedResumeResource({episodeId:resource.episodeId,getState:async()=>completed,getPlayback:async()=>playback,isCurrent:()=>true}),undefined);
  }
 });
+
+test('下一集下载失败不阻止已缓存的当前集恢复定位',async()=>{
+ const full={...resource,progressive:false};
+ const value=await completedResumeResource({episodeId:resource.episodeId,isCurrent:()=>true,
+  getState:async()=>({...completed,failed:1,cachedCurrentId:resource.episodeId}),getPlayback:async()=>full});
+ assert.equal(value?.url,full.url+'?complete=1');
+});

@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
 import {webPlayback,inspectMp4} from '../src/main/web-playback';
 import {ContentProvider} from '../src/main/provider';
+import {MediaCache} from '../src/main/media';
+import {Diagnostics} from '../src/main/diagnostics';
+import {AppError} from '../src/main/errors';
 const ID='7695386527160863769';
 const box=(name:string,...parts:Buffer[])=>{const body=Buffer.concat(parts),head=Buffer.alloc(8);head.writeUInt32BE(body.length+8);head.write(name,4);return Buffer.concat([head,body])};
 function movie(codec='avc1',audio='mp4a',version=0){
@@ -54,4 +60,65 @@ test('an unavailable public episode is reported rather than replaced with a prev
  let calls=0;
  await assert.rejects(webPlayback(ID,(async()=>{calls++;return Response.json({error:'public_fallback_unavailable'},{status:403})}) as typeof fetch),{code:'WEB_PUBLIC_UNAVAILABLE'});
  assert.equal(calls,1);
+});
+
+test('playback retries the exact native episode before using the public compatibility source',async t=>{
+ for(const outcome of ['native-recovered','web-compatible','web-unavailable']){
+  await t.test(outcome,async t=>{
+   const directory=await mkdtemp(path.join(tmpdir(),'manju-source-retry-'));
+   const diagnostics=new Diagnostics();
+   const lookups:string[]=[];
+   const provider=new ContentProvider({request:async(_endpoint,body)=>{
+    assert.deepEqual((body as {video_id:string}).video_id,ID);
+    lookups.push('native');
+    if(outcome!=='native-recovered'||lookups.length===1)throw new AppError('API_EMPTY','empty');
+    return {code:0,data:{video_model:{video_duration:60.033,video_list:[{
+     definition:'1080p',codec_type:'h264',size:1024,main_url:'https://example.com/native',encrypt:false,
+    }]}}};
+   }},{fetch:async(input,init)=>{
+    if(new URL(String(input)).hostname==='hongguoduanju.com'){
+     lookups.push('web');
+     assert.deepEqual(JSON.parse(String(init?.body)),{item_id:ID});
+     if(outcome==='web-unavailable')return new Response(null,{status:403});
+     return Response.json({base_resp:{StatusCode:0},main_url:'https://v26-hgweb.qznovelvod.com/x',url_expire:Math.floor(Date.now()/1000)+300});
+    }
+    const bytes=movie();
+    return new Response(bytes,{status:206,headers:{'Content-Range':range(bytes)}});
+   }});
+   // End preparation at the cache budget check, after real source selection and before downloading.
+   const media=new MediaCache(directory,'unused-ffmpeg',provider.getResource.bind(provider),{
+    diagnostics,freeBytes:async()=>10*1024**3,
+   });
+   t.after(async()=>{await media.close();await rm(directory,{recursive:true,force:true})});
+   await media.init();
+   media.setLimits({maxBytes:1,bytesPerSecond:0});
+   await assert.rejects(media.prepare(ID),{code:outcome==='web-unavailable'?'WEB_PUBLIC_UNAVAILABLE':'CACHE_BUDGET'});
+   assert.deepEqual(lookups,outcome==='native-recovered'?['native','native']:['native','native','web']);
+   assert.deepEqual(diagnostics.snapshot('0.1.6').events.filter(e=>e.stage==='resolve').map(e=>e.code),
+    outcome==='native-recovered'?['OK']:outcome==='web-compatible'?['WEB_COMPATIBILITY']:[]);
+  });
+ }
+});
+
+test('不支持的编码只在允许兼容取源时使用同集且时长匹配的网页视频',async()=>{
+ let duration=60,calls=0;
+ const provider=new ContentProvider({request:async()=>({code:0,data:{video_model:{
+  video_duration:duration,video_list:[{codec_type:'bytevc2',definition:'1080p'}],
+ }}})},{fetch:async(input,init)=>{
+  calls++;
+  if(String(input).includes('hongguoduanju.com')){
+   assert.deepEqual(JSON.parse(String(init?.body)),{item_id:ID});
+   return Response.json({base_resp:{StatusCode:0},main_url:'https://v26-hgweb.qznovelvod.com/x',url_expire:Date.now()/1000+300});
+  }
+  const bytes=movie();
+  return new Response(bytes,{status:206,headers:{'Content-Range':range(bytes)}});
+ }});
+ await assert.rejects(provider.getResource(ID,'auto',false),{code:'UNSUPPORTED_CODEC'});
+ assert.equal(calls,0);
+ const fallback=await provider.getResource(ID,'auto',true);
+ assert.equal(fallback.episodeId,ID);
+ assert.equal(fallback.definition,'360p');
+ assert.equal(fallback.source,'web-compatibility');
+ duration=180;
+ await assert.rejects(provider.getResource(ID,'auto',true),{code:'WEB_DURATION_MISMATCH'});
 });

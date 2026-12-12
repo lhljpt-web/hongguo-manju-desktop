@@ -1,6 +1,8 @@
 import {safeJson} from './json';
 import {webPlayback} from './web-playback';
+import {matchesEncodedDuration} from './progressive';
 import { randomUUID } from 'node:crypto';
+import type {Diagnostics} from './diagnostics';
 import type { ApiTransport, Board, Catalog, Episode, Resource, Series, Work,VideoQuality } from '../shared/types.ts';
 
 type RecordData = Record<string, any>;
@@ -85,15 +87,53 @@ function selectedItems(selector: unknown): RecordData[] {
   return items;
 }
 
+class MetadataCache<T> {
+  private readonly values = new Map<string, {value: T; expires: number}>();
+  private readonly pending = new Map<string, Promise<T>>();
+
+  constructor(private readonly ttl: number, private readonly limit: number, private readonly record: (code: string) => void) {}
+
+  async get(key: string, refresh: boolean, request: () => Promise<T>): Promise<T> {
+    const active = this.pending.get(key);
+    if (active) {
+      this.record('JOIN');
+      return structuredClone(await active);
+    }
+    const entry = this.values.get(key);
+    if (entry && !refresh && entry.expires > Date.now()) {
+      this.values.delete(key);
+      this.values.set(key, entry);
+      this.record('HIT');
+      return structuredClone(entry.value);
+    }
+    this.record(refresh ? 'REFRESH' : 'MISS');
+    const task = request();
+    this.pending.set(key, task);
+    try {
+      const value = await task;
+      this.values.delete(key);
+      if (this.values.size >= this.limit) this.values.delete(this.values.keys().next().value!);
+      this.values.set(key, {value, expires: Date.now() + this.ttl});
+      return structuredClone(value);
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+}
+
 export class ContentProvider {
   private readonly transport: ApiTransport;
   private readonly fetcher: typeof fetch;
   private readonly searchPage?: (url:URL)=>Promise<string>;
+  private readonly catalogCache: MetadataCache<Catalog>;
+  private readonly seriesCache: MetadataCache<Series>;
 
-  constructor(transport: ApiTransport, options: { fetch?: typeof fetch;searchPage?:(url:URL)=>Promise<string> } = {}) {
+  constructor(transport: ApiTransport, options: { fetch?: typeof fetch;searchPage?:(url:URL)=>Promise<string>; diagnostics?: Diagnostics } = {}) {
     this.transport = transport;
     this.fetcher = options.fetch ?? globalThis.fetch;
     this.searchPage = options.searchPage;
+    this.catalogCache = new MetadataCache(120_000, 24, code => options.diagnostics?.record({stage:'catalog_cache', code}));
+    this.seriesCache = new MetadataCache(300_000, 64, code => options.diagnostics?.record({stage:'series_cache', code}));
   }
 
   private async api(path: string, body?: unknown, extra?: Record<string, string | number | boolean>,signal?:AbortSignal): Promise<RecordData> {
@@ -114,9 +154,13 @@ export class ContentProvider {
     return response.data;
   }
 
-  async catalog(board: Board, offset = 0): Promise<Catalog> {
+  async catalog(board: Board, offset = 0, refresh = false): Promise<Catalog> {
     if (!Object.hasOwn(BOARDS, board)) fail('INVALID_BOARD', '榜单类型无效。');
     offsetValue(offset);
+    return this.catalogCache.get(`${board}:${offset}`, refresh === true, () => this.fetchCatalog(board, offset));
+  }
+
+  private async fetchCatalog(board: Board, offset: number): Promise<Catalog> {
     const requested = BOARDS[board];
     const data = await this.api('/reading/bookapi/bookmall/cell/change/v', undefined, {
       cell_id: '7470092475068071998', tab_type: 26, client_req_type: 2, client_template: 2, screen_width_px: 1350,
@@ -245,7 +289,7 @@ export class ContentProvider {
     if (!record(data?.series_data) || !Array.isArray(data.chapter_ids) || !data.chapter_ids.length) fail('INVALID_SHARE_DATA', '分享页面没有完整的作品信息。');
     const id = identifier(model.linkParams?.schemeParams?.video_id || model.params?.series_id, 'SERIES');
     const ids = data.chapter_ids.map((value: unknown) => identifier(value, 'EPISODE'));
-    const series = await this.getSeries(id);
+    const series = await this.getSeries(id, true);
     if (series.title !== text(data.series_data.title) || series.episodes.length !== ids.length ||
       series.episodes.some((episode, index) => episode.id !== ids[index]) ||
       (data.series_data.serial_count != null && series.total !== count(data.series_data.serial_count))) {
@@ -254,8 +298,12 @@ export class ContentProvider {
     return series;
   }
 
-  async getSeries(id: string): Promise<Series> {
+  async getSeries(id: string, refresh = false): Promise<Series> {
     identifier(id, 'SERIES');
+    return this.seriesCache.get(id, refresh === true, () => this.fetchSeries(id));
+  }
+
+  private async fetchSeries(id: string): Promise<Series> {
     const data = await this.api('/novel/player/multi_video_detail/v1/', { series_id: id, biz_param: {
       detail_page_version: 0, disable_digg_stat: false, disable_video_relate_book: false, need_all_video_definition: false,
       need_mp4_align: false, screen_width_px: '900', source: 7, use_os_player: false, use_server_dns: false,
@@ -279,7 +327,7 @@ export class ContentProvider {
   }
 
   // Internal main-process API. Never forward this object to the renderer or persist it in history.
-  async getResource(episodeId: string,quality:VideoQuality='auto',signal?:AbortSignal): Promise<Resource> {
+  async getResource(episodeId: string,quality:VideoQuality='auto',allowWebFallback?:boolean,signal?:AbortSignal): Promise<Resource> {
     identifier(episodeId, 'EPISODE');
     if(quality!=='auto'&&!QUALITY_ORDER.includes(quality))fail('INVALID_QUALITY','画质选项无效。');
     let data: RecordData;
@@ -287,9 +335,9 @@ export class ContentProvider {
       data = await this.api('/novel/player/video_model/v1/', { video_id: episodeId, content_type: 1,
         biz_param: { need_all_video_definition: true, video_platform: 3 } },undefined,signal);
     } catch (error) {
-      // The native gateway now returns HTTP 200 with an empty body. Use the
-      // site's own public compatibility player; preserve unrelated failures.
-      if (error instanceof Error && 'code' in error && error.code === 'API_EMPTY') return webPlayback(episodeId, this.fetcher);
+      if (allowWebFallback!==false && error instanceof Error && 'code' in error && error.code === 'API_EMPTY') {
+        return webPlayback(episodeId, this.fetcher,signal);
+      }
       throw error;
     }
     let model = data.video_model;
@@ -311,7 +359,14 @@ export class ContentProvider {
       const rank = (definition: unknown) => { const index = QUALITY_ORDER.indexOf(text(definition)); return index < 0 ? 99 : index; };
       return rank(left.definition) - rank(right.definition);
     });
-    if (!tracks.length) fail('UNSUPPORTED_CODEC', '此分集没有当前播放器支持的视频编码。');
+    if (!tracks.length) {
+      if(allowWebFallback&&Number(model.video_duration)>0){
+        const compatible=await webPlayback(episodeId,this.fetcher,signal);
+        if(matchesEncodedDuration(compatible.duration,Number(model.video_duration)))return compatible;
+        fail('WEB_DURATION_MISMATCH','官网兼容视频与本集时长不符，已停止播放。');
+      }
+      fail('UNSUPPORTED_CODEC', '此分集没有当前播放器支持的视频编码。');
+    }
     const availableQualities=[...new Set(tracks.map(track=>text(track.definition)).filter(value=>QUALITY_ORDER.includes(value)))];
     const ceiling=quality==='auto'?0:QUALITY_ORDER.indexOf(quality);
     const track = quality==='auto'?tracks[0]:tracks.find(track=>QUALITY_ORDER.indexOf(text(track.definition))>=ceiling&&QUALITY_ORDER.includes(text(track.definition)))??tracks.at(-1)!;

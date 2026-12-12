@@ -1,7 +1,7 @@
 import {encodingRateArgs} from './encoding-budget';
-import {randomUUID,createHash} from 'node:crypto';import {spawn} from 'node:child_process';import {mkdir,writeFile,readFile,stat,statfs,unlink,rename,readdir,open,copyFile} from 'node:fs/promises';import {createReadStream,constants} from 'node:fs';import {Readable} from 'node:stream';import path from 'node:path';
+import {randomUUID,createHash} from 'node:crypto';import {spawn} from 'node:child_process';import {mkdir,writeFile,readFile,stat,statfs,unlink,rename,readdir,copyFile} from 'node:fs/promises';import {createReadStream,constants} from 'node:fs';import {Readable} from 'node:stream';import path from 'node:path';
 import type {Resource,Playback,BufferState,CacheActivity,VideoQuality,CachePriority} from '../shared/types';import {AppError} from './errors';import {validId} from './library';
-import {downloadMedia} from './resumable-download';import {GrowingMedia,ProgressiveEncoder,streamableMp4,matchesEncodedDuration} from './progressive';import {TransferLimiter} from './transfer-limits';import {Diagnostics} from './diagnostics';
+import {downloadMedia} from './resumable-download';import {GrowingMedia,ProgressiveEncoder,ProgressiveInput,streamableMp4,matchesEncodedDuration} from './progressive';import {TransferLimiter} from './transfer-limits';import {Diagnostics} from './diagnostics';
 
 export function parseRange(header:string|null,size:number):{start:number;end:number;status:number}|null{
  if(!Number.isSafeInteger(size)||size<=0)return null;if(!header)return {start:0,end:size-1,status:200};
@@ -24,13 +24,14 @@ export function decodeContentKey(encoded:string):Buffer{
  const prefix=String.fromCharCode(decoded[0]);if(!/^[0-9a-f]$/.test(prefix))throw new AppError('UNSUPPORTED_RESOURCE','视频密钥格式暂不支持');
  const key=decoded.subarray(1,count-Number.parseInt(prefix,16)).toString('ascii');if(!/^[0-9a-f]{32}$/.test(key))throw new AppError('UNSUPPORTED_RESOURCE','视频密钥格式暂不支持');return Buffer.from(key,'hex');
 }
-interface CacheEntry { key:string; file:string; episodeId:string; duration:number; definition:string; touched:number; policy:string; bytes?:number;quality?:VideoQuality;availableQualities?:string[];codec?:string;size?:number }
+interface CacheEntry { key:string; file:string; episodeId:string; duration:number; definition:string; touched:number; policy:string; bytes:number;quality?:VideoQuality;availableQualities?:string[];codec?:string;size?:number }
 export interface BackgroundGroup {id:string;ids:string[];paused:boolean;priority?:CachePriority}
 // Older caches used lower-resolution-first selection and stronger compression.
 const CACHE_POLICY='highest-resolution-crf20-v1';
 interface MediaJob {
  id:string; force:boolean; foreground:boolean; controller:AbortController;
  progress?:CacheActivity;
+ sourceComplete?:boolean;
  promise:Promise<Playback>; resolve:(value:Playback)=>void; reject:(error:unknown)=>void;
  completion?:Promise<void>;ready?:boolean;everReady?:boolean;progressivePlayback?:Playback;quality:VideoQuality;capacityBytes?:number;capacityCommitted?:boolean;processingActive?:boolean;
 }
@@ -66,30 +67,40 @@ export class MediaCache {
  private deletionMetadata=new Map<string,string>();
  private transferStarted=0;
  private quality:VideoQuality='auto';private maxBytes=0;private limiter=new TransferLimiter();private growing=new Map<string,GrowingMedia>();private partialBytes=new Map<string,number>();
- constructor(private directory:string,private ffmpeg:string,private getResource:(id:string,quality?:VideoQuality,signal?:AbortSignal)=>Promise<Resource>,private options:{freeBytes?:()=>Promise<number>;concurrency?:number;diagnostics?:Diagnostics;progressive?:boolean}={}){}
- async init(){await mkdir(this.directory,{recursive:true});for(const name of await readdir(this.directory)){
+ constructor(private directory:string,private ffmpeg:string,private getResource:(id:string,quality:VideoQuality,allowWebFallback:boolean,signal?:AbortSignal)=>Promise<Resource>,private options:{freeBytes?:()=>Promise<number>;concurrency?:number;diagnostics?:Diagnostics;progressive?:boolean}={}){}
+ async init(){await mkdir(this.directory,{recursive:true});const files=await readdir(this.directory);for(const name of files){
   if(/^[a-f0-9]{32}\.json$/.test(name)){try{const e=JSON.parse(await readFile(path.join(this.directory,name),'utf8'));if(e.policy===CACHE_POLICY&&validId(e.episodeId)&&Number.isFinite(e.duration)&&e.duration>0&&typeof e.definition==='string'&&e.key===name.slice(0,32)){e.file=path.join(this.directory,e.key+'.mp4');const info=await stat(e.file);if(info.size>0&&info.size<=FILE_LIMIT){e.bytes=info.size;this.entries.set(e.episodeId,e)}}}catch{}}
   if(/^[a-f0-9]{32}\.(?:input|working)\.mp4$/.test(name))await unlink(path.join(this.directory,name)).catch(()=>{});
   if(/^[a-f0-9]{32}\.partial\.mp4$/.test(name)){const info=await stat(path.join(this.directory,name));if(info.size<=FILE_LIMIT&&Date.now()-info.mtimeMs<7*86400000)this.partialBytes.set(name,info.size);else{await unlink(path.join(this.directory,name)).catch(()=>{});await unlink(path.join(this.directory,name.replace('.mp4','.json'))).catch(()=>{})}}
  }
-  const liveKeys=new Set([...this.entries.values()].map(e=>e.key));for(const name of await readdir(this.directory)){if(/^[a-f0-9]{32}\.(?:mp4|json)$/.test(name)&&!liveKeys.has(name.split('.')[0]))await unlink(path.join(this.directory,name)).catch(()=>{})}
+  const liveKeys=new Set([...this.entries.values()].map(e=>e.key));for(const name of files){if(/^[a-f0-9]{32}\.(?:mp4|json)$/.test(name)&&!liveKeys.has(name.split('.')[0]))await unlink(path.join(this.directory,name)).catch(()=>{})}
   // Defer size/age eviction until a work is opened so a completed series survives restart.
  }
- setBufferWindow(ids:string[]):BufferState{
-  if(!Array.isArray(ids)||ids.length>5000||ids.some(id=>!validId(id))||new Set(ids).size!==ids.length)throw new AppError('INVALID_INPUT','缓冲剧集列表无效');
+ setBufferWindow(ids:string[],lookAhead?:0|1):BufferState{
+  if((lookAhead!==undefined&&lookAhead!==0&&lookAhead!==1)||!Array.isArray(ids)||ids.length>5000||ids.some(id=>!validId(id))||new Set(ids).size!==ids.length)throw new AppError('INVALID_INPUT','缓冲剧集列表无效');
   if(this.closing)return this.bufferState();
   const sameWork=ids.length===this.protectedIds.size&&ids.every(id=>this.protectedIds.has(id));
   if(ids.length){this.protectedIds=new Set(ids);if(!sameWork)this.pausedMessage=''}
-  this.window=[...ids];this.failed=new Set([...this.failed].filter(id=>ids.includes(id)||this.groups.some(group=>group.ids.includes(id))));
+  this.window=lookAhead===undefined?[...ids]:ids.slice(0,1+lookAhead);this.failed=new Set([...this.failed].filter(id=>ids.includes(id)||this.groups.some(group=>group.ids.includes(id))));
   for(const job of this.jobs.values()){
    if(job.foreground&&job.id!==ids[0]){if(this.inBackground(job.id)&&this.activeJobs.has(job))job.foreground=false;else this.cancel(job)}
-   else if(!ids.includes(job.id)&&!this.inBackground(job.id))this.cancel(job);
+   else if(!this.window.includes(job.id)&&!this.inBackground(job.id))this.cancel(job);
   }
   this.pump();
   return this.bufferState();
  }
- bufferState():BufferState{return this.stateFor(this.window)}
- stateFor(ids:string[]):BufferState{
+ bufferState():BufferState{
+  const current=this.window[0];
+  const ids=current?[...this.protectedIds]:[];
+  const state=this.stateFor(ids,false);
+  const primary=state.activities?.find(item=>item.episodeId===current);
+  if(state.status==='preparing'&&!state.activeId&&this.window.every(id=>this.cached(id)))state.status='idle';
+  return {...state,...(primary?{activeId:current,active:primary.activity}:{}),
+   cachedCurrentId:this.cached(current)?current:undefined,bytesPerSecond:this.downloadBytesPerSecond,
+   cachedIds:ids.filter(id=>this.cached(id)),nextId:this.window[1]};
+ }
+ get working(){return this.activeJobs.size>0}
+ stateFor(ids:string[],includeBytes=true):BufferState{
   const total=ids.length,ready=ids.filter(id=>this.cached(id)).length;
   const failed=ids.filter(id=>!this.cached(id)&&this.failed.has(id)).length;
   const activities=[...this.activeJobs].filter(job=>!job.controller.signal.aborted&&ids.includes(job.id)).map(job=>({episodeId:job.id,activity:job.progress?{...job.progress}:undefined}));
@@ -97,13 +108,13 @@ export class MediaCache {
   const currentFailed=!this.groups.length&&this.failed.has(ids[0])&&!this.cached(ids[0]);
   const status:BufferState['status']=!total?'idle':ready===total?'complete':this.pausedMessage?'paused':currentFailed?'partial':activeId||ready+failed<total?'preparing':'partial';
   const message=status==='paused'?this.pausedMessage:status==='complete'?'全剧已缓存，可直接播放已缓存剧集':status==='partial'?'部分剧集准备失败，可重试缓存':'';
-  return {status,total,ready,failed,activeId,active:activities[0]?.activity,activities,cachedBytes:ids.reduce((sum,id)=>sum+this.retainedBytes(id),0),message};
+  return {status,total,ready,failed,activeId,active:activities[0]?.activity,activities,cachedBytes:includeBytes?ids.reduce((sum,id)=>sum+this.retainedBytes(id),0):undefined,message};
  }
  private inBackground(id:string){return this.groups.some(group=>!group.paused&&group.ids.includes(id))}
  setBackgroundGroups(groups:BackgroundGroup[]){
   if(!Array.isArray(groups)||groups.length>100||groups.some(group=>!validId(group.id)||!Array.isArray(group.ids)||group.ids.length>5000||group.ids.some(id=>!validId(id))||new Set(group.ids).size!==group.ids.length))throw new AppError('INVALID_INPUT','后台缓存队列无效');
   this.groups=groups.map(group=>({...group,ids:[...group.ids]}));
-  for(const job of this.jobs.values())if(!job.foreground&&!this.inBackground(job.id)&&job.id!==this.window[0])this.cancel(job);
+  for(const job of this.jobs.values())if(!job.foreground&&!this.inBackground(job.id)&&!this.window.includes(job.id))this.cancel(job);
   this.pump();
  }
  retryBuffer(ids?:string[]){
@@ -115,9 +126,14 @@ export class MediaCache {
   if(!validId(id))return Promise.reject(new AppError('INVALID_INPUT','剧集编号无效'));
   if(this.closing)return Promise.reject(cancelled());
   if(this.suspended)return Promise.reject(new AppError('CACHE_MOVING','正在迁移缓存，请稍后再播放'));
-  const cached=this.cached(id);if(cached&&!force){cached.touched=Date.now();return Promise.resolve(this.result(cached))}
+  const cached=this.cached(id);
+  if(cached&&!force){
+   this.options.diagnostics?.record({stage:'media_cache',code:'HIT'});
+   cached.touched=Date.now();return Promise.resolve(this.result(cached));
+  }
   const existing=this.jobs.get(id);
-  if(existing&&!existing.controller.signal.aborted){if(force&&existing.everReady)this.cancel(existing);else{existing.foreground=true;if(existing.progressivePlayback)existing.resolve(existing.progressivePlayback);if(existing.progress?.stage==='waiting')this.prioritizeProcessing(existing.controller.signal);return existing.promise}}
+  if(existing&&!existing.controller.signal.aborted){if(force&&existing.everReady)this.cancel(existing);else{this.options.diagnostics?.record({stage:'media_cache',code:'JOIN'});existing.foreground=true;if(existing.progressivePlayback)existing.resolve(existing.progressivePlayback);if(existing.progress?.stage==='waiting')this.prioritizeProcessing(existing.controller.signal);return existing.promise}}
+  this.options.diagnostics?.record({stage:'media_cache',code:force?'REFRESH':'MISS'});
   // A new current episode takes priority; a useful in-flight episode is adopted above.
   if(this.activeJobs.size>=this.concurrency){const background=[...this.activeJobs].find(job=>!job.foreground&&job.id!==id);if(background)this.cancel(background)}
   this.failed.delete(id);
@@ -180,7 +196,7 @@ export class MediaCache {
  async deleteEpisodes(ids:string[]):Promise<{freedBytes:number}>{
   if(!Array.isArray(ids)||ids.length>5000||ids.some(id=>!validId(id))||new Set(ids).size!==ids.length)throw new AppError('INVALID_INPUT','删除缓存的分集列表无效');
   if(this.suspended||this.closing)throw new AppError('CACHE_BUSY','缓存正在迁移或退出，请稍后再删除');
-  if(ids.some(id=>this.window.includes(id)))throw new AppError('CACHE_IN_USE','作品仍在播放页打开，请先返回缓存中心再删除');
+  if(this.window.length&&ids.some(id=>this.protectedIds.has(id)))throw new AppError('CACHE_IN_USE','作品仍在播放页打开，请先返回缓存中心再删除');
   this.suspended=true;let freedBytes=0,failed=false;
   try{
    const selected=new Set(ids),pending=[...new Set([...this.jobs.values(),...this.activeJobs])].filter(job=>selected.has(job.id));
@@ -237,7 +253,11 @@ export class MediaCache {
   if(!job&&!this.pausedMessage){
    // Temporary advance episodes share the same round robin as persistent works.
    const groups=Array.from({length:4},(_,round)=>this.groups.filter(group=>round<(group.priority==='high'?4:group.priority==='low'?1:2))).flat();
-   if(this.window[0]&&(this.cached(this.window[0])||[...this.jobs.values()].some(job=>job.id===this.window[0]&&job.ready))&&!groups.some(group=>group.ids.includes(this.window[0])))groups.push({id:'current',ids:this.window.slice(1),paused:false});
+   const current=this.window[0],playing=this.jobs.get(current);
+   // Overlap next-episode setup with encoding, after the current network transfer.
+   if(this.cached(current)||playing?.sourceComplete&&playing.ready){
+    groups.push({id:'current',ids:this.window.slice(1),paused:false});
+   }
    for(let n=0;n<groups.length;n++){
     const index=(this.groupCursor+n)%groups.length,group=groups[index];
     const id=!group.paused?group.ids.find(id=>!this.cached(id)&&!this.failed.has(id)&&!this.jobs.has(id)):undefined;
@@ -261,9 +281,23 @@ export class MediaCache {
  }
  private async run(job:MediaJob):Promise<Playback>{
   const signal=job.controller.signal;let last:unknown;
+  let downloadStarted=false;
   for(let attempt=0;attempt<2;attempt++){
    check(signal);
-   try{job.progress={stage:'resolving'};await this.ensureSpace(signal);const start=Date.now(),resource=await abortable(this.getResource(job.id,job.quality,signal),signal);this.options.diagnostics?.record({stage:'resolve',code:'OK',ms:Date.now()-start});check(signal);if(!Number.isSafeInteger(resource.size)||resource.size<=0||resource.size>FILE_LIMIT)throw new AppError('UNSUPPORTED_RESOURCE','播放资源不完整或大小暂不支持');job.capacityBytes=resource.size;job.capacityCommitted=false;this.checkBudget(job);return await this.create(resource,signal,progress=>{if(!signal.aborted)job.progress=progress},job,attempt===0)}
+   try{
+    job.sourceComplete=false;job.progress={stage:'resolving'};
+    await this.ensureSpace(signal);
+    const start=Date.now();
+    // Spend the existing retry on the original source before accepting the web fallback.
+    const resource=await abortable(this.getResource(job.id,job.quality,attempt===1,signal),signal);
+    this.options.diagnostics?.record({stage:'resolve',code:resource.source==='web-compatibility'?'WEB_COMPATIBILITY':'OK',ms:Date.now()-start});
+    check(signal);
+    if(!Number.isSafeInteger(resource.size)||resource.size<=0||resource.size>FILE_LIMIT)throw new AppError('UNSUPPORTED_RESOURCE','播放资源不完整或大小暂不支持');
+    job.capacityBytes=resource.size;job.capacityCommitted=false;this.checkBudget(job);
+    const firstDownload=!downloadStarted;
+    downloadStarted=true;
+    return await this.create(resource,signal,progress=>{if(!signal.aborted)job.progress=progress},job,firstDownload);
+   }
    catch(error){last=error;this.options.diagnostics?.record({stage:'playback',code:error instanceof AppError?error.code:'UNKNOWN'});if(signal.aborted||this.closing)throw cancelled();if(error instanceof AppError&&['DISK_SPACE','DISK_CHECK','CACHE_BUDGET','NETWORK'].includes(error.code))throw error}
   }
   throw last;
@@ -277,40 +311,78 @@ export class MediaCache {
    if(!Number.isFinite(available)||available<SPACE_RESERVE+2*FILE_LIMIT*this.concurrency)throw new AppError('DISK_SPACE',`缓存空间不足，已暂停准备新剧集；请至少留出 ${((SPACE_RESERVE+2*FILE_LIMIT*this.concurrency)/1024**3).toFixed(1)} GiB 可用空间后点击重试缓存`);
   }catch(error){check(signal);if(error instanceof AppError)throw error;throw new AppError('DISK_CHECK','无法检查缓存磁盘空间，已暂停准备新剧集；请检查磁盘后重试缓存')}
  }
- private result(e:CacheEntry):Playback{return {url:`manju-media://local/${e.key}`,duration:e.duration,definition:e.definition,episodeId:e.episodeId,availableQualities:e.availableQualities,codec:e.codec,size:e.size}}
+ private result(e:Pick<CacheEntry,'key'|'duration'|'definition'|'episodeId'|'availableQualities'|'codec'|'size'>):Playback{return {url:`manju-media://local/${e.key}`,duration:e.duration,definition:e.definition,episodeId:e.episodeId,availableQualities:e.availableQualities,codec:e.codec,size:e.size}}
  private partialName(id:string,quality:VideoQuality){return createHash('sha256').update(id+':'+quality).digest('hex').slice(0,32)+'.partial'}
- private async create(resource:Resource,signal:AbortSignal,report:(activity:CacheActivity)=>void,job:MediaJob,firstAttempt:boolean):Promise<Playback>{
+ private async create(resource:Resource,signal:AbortSignal,report:(activity:CacheActivity)=>void,job:MediaJob,firstDownload:boolean):Promise<Playback>{
   check(signal);
   if(!(resource.duration>0)||resource.duration>1800||!(resource.size>0)||resource.size>FILE_LIMIT)throw new AppError('UNSUPPORTED_RESOURCE','播放资源不完整或大小暂不支持');
   const key=randomUUID().replaceAll('-',''),partial=this.partialName(resource.episodeId,job.quality);const input=path.join(this.directory,partial+'.mp4'),checkpoint=path.join(this.directory,partial+'.json'),working=path.join(this.directory,key+'.working.mp4'),output=path.join(this.directory,key+'.mp4');
-  const metadata=path.join(this.directory,key+'.json');let committed=false,downloaded=false,encoder:ProgressiveEncoder|undefined,release:(()=>void)|undefined,growing:GrowingMedia|undefined,prefix=Buffer.alloc(0),decided=false,processingMs=0;
+  const metadata=path.join(this.directory,key+'.json');let committed=false,downloaded=false,encoder:ProgressiveEncoder|undefined,feed:ProgressiveInput|undefined,release:(()=>void)|undefined,growing:GrowingMedia|undefined,prefix=Buffer.alloc(0),decided=false,processingMs=0;
   const contentKey=resource.encrypted?decodeContentKey(resource.spade||''):null;
   try{
    report({stage:'downloading',transferred:0,total:resource.size,percent:0});
    const downloadStart=Date.now(),fingerprint=createHash('sha256').update([resource.episodeId,resource.definition,resource.codec,resource.size,resource.encrypted,resource.spade||''].join(':')).digest('hex');
-   const streamAllowed=this.options.progressive!==false&&firstAttempt&&!job.force;
-    await downloadMedia({url:resource.url,path:input,metadataPath:checkpoint,size:resource.size,fingerprint,signal,throttle:async(bytes,signal)=>{await this.limiter.consume(bytes,signal);this.transferred(bytes)},onProgress:(bytes,total)=>{this.partialBytes.set(partial+'.mp4',bytes);report({stage:'downloading',transferred:bytes,total,percent:Math.floor(bytes/total*100)})},...(streamAllowed?{onChunk:async(chunk:Uint8Array)=>{
-    if(encoder){await encoder.write(chunk);return}if(decided)return;
+   let encodedPercent=0;
+   const streamAllowed=this.options.progressive!==false&&firstDownload&&!job.force;
+   const streamChunk=async(chunk:Uint8Array,offset:number):Promise<void>=>{
+    if(feed){feed.advance(offset+chunk.length);return}
+    if(decided)return;
     prefix=Buffer.concat([prefix,chunk]);const candidate=streamableMp4(prefix);if(candidate===false||prefix.length>2*1024*1024){decided=true;prefix=Buffer.alloc(0);return}if(candidate!==true)return;
-    decided=true;report({stage:'waiting'});release=await this.processor(signal);job.processingActive=true;check(signal);processingMs=Date.now();
-    encoder=new ProgressiveEncoder(this.ffmpeg,working,contentKey,resource.duration,resource.codec,signal,()=>{});growing=new GrowingMedia(working);this.growing.set(key,growing);
-     void encoder.ready.then(()=>{if(signal.aborted)return;job.ready=true;job.everReady=true;job.progressivePlayback={...this.result({key,file:working,episodeId:resource.episodeId,duration:resource.duration,definition:resource.definition,touched:Date.now(),policy:CACHE_POLICY,availableQualities:resource.availableQualities,codec:resource.codec,size:resource.size}),progressive:true};if(job.foreground)job.resolve(job.progressivePlayback);this.pump()}).catch(()=>{});
-    await encoder.write(prefix);prefix=Buffer.alloc(0);
-   }}:{})});
-   downloaded=true;this.options.diagnostics?.record({stage:'download',code:'OK',ms:Date.now()-downloadStart});check(signal);
-   if(encoder){report({stage:'processing',percent:99});await encoder.end();this.options.diagnostics?.record({stage:'processing',code:'OK',ms:Date.now()-processingMs});release?.();release=undefined;job.processingActive=false}
-   else{
-   report({stage:'waiting'});release=await this.processor(signal);job.processingActive=true;
-   try{
-   check(signal);report({stage:'processing',percent:0});processingMs=Date.now();
-   const progress=(percent:number)=>report({stage:'processing',percent});
-   if(['h264','avc1'].includes(resource.codec)){
-    try{await this.transcode(input,working,contentKey,resource.duration,signal,progress,true);if((await stat(working)).size>FILE_LIMIT)throw new AppError('MEDIA_DECODE','封装文件过大，改用兼容编码')}
-    catch(error){check(signal);if(!(error instanceof AppError)||error.code!=='MEDIA_DECODE')throw error;report({stage:'processing',percent:0});await this.transcode(input,working,contentKey,resource.duration,signal,progress)}
-   }else await this.transcode(input,working,contentKey,resource.duration,signal,progress);
-   this.options.diagnostics?.record({stage:'processing',code:'OK',ms:Date.now()-processingMs});
-   }finally{release?.();release=undefined;job.processingActive=false}
+    decided=true;
+    // Extra offline downloads can finish to disk while both encoders are busy.
+    if(!job.foreground&&this.processing>=2){prefix=Buffer.alloc(0);return}
+    report({stage:'waiting'});release=await this.processor(signal);job.processingActive=true;check(signal);processingMs=Date.now();
+    encoder=new ProgressiveEncoder(this.ffmpeg,working,contentKey,resource.duration,resource.codec,signal,percent=>{
+     encodedPercent=percent;
+     if(downloaded)report({stage:'processing',percent});
+    });
+    feed=new ProgressiveInput(input,encoder,signal);
+    growing=new GrowingMedia(working);this.growing.set(key,growing);
+    void encoder.ready.then(()=>{
+     if(signal.aborted)return;
+     job.ready=true;
+     job.everReady=true;
+     job.progressivePlayback={...this.result({...resource,key}),progressive:true};
+     this.options.diagnostics?.record({stage:'playback',code:'STREAM_READY',ms:Date.now()-downloadStart});
+     if(job.foreground)job.resolve(job.progressivePlayback);
+     this.pump();
+    }).catch(()=>{});
+    feed.advance(prefix.length);prefix=Buffer.alloc(0);
+   };
+   await downloadMedia({
+    url:resource.url,path:input,metadataPath:checkpoint,size:resource.size,fingerprint,signal,
+    idleTimeoutMs:job.foreground?15_000:undefined,
+    throttle:async(bytes,signal)=>{
+     await this.limiter.consume(bytes,signal);
+     this.transferred(bytes);
+    },
+    onProgress:(bytes,total)=>{
+     this.partialBytes.set(partial+'.mp4',bytes);
+     report({stage:'downloading',transferred:bytes,total,percent:Math.floor(bytes/total*100)});
+    },
+    onChunk:streamAllowed?streamChunk:undefined,
+   });
+   downloaded=true;job.sourceComplete=true;
+   this.options.diagnostics?.record({stage:'download',code:'OK',ms:Date.now()-downloadStart});check(signal);
+   if(job.ready)this.pump();
+   if(encoder){
+    report({stage:'processing',percent:encodedPercent});
+    try{
+     await feed!.finish();
+     await encoder.end();
+     this.options.diagnostics?.record({stage:'processing',code:'OK',ms:Date.now()-processingMs});
+    }catch(error){
+     check(signal);
+     if(job.ready)throw error;
+     // No reader has seen this output. Reuse the validated source instead of downloading twice.
+     encoder.stop();
+     await encoder.finished.catch(()=>{});
+     encoder=undefined;
+     this.growing.delete(key);
+     growing=undefined;
+    }finally{release?.();release=undefined;job.processingActive=false}
    }
+   if(!encoder)await this.prepareFile(job,resource,input,working,contentKey,report);
    contentKey?.fill(0);check(signal);
    report({stage:'finalizing'});
    const info=await stat(working);if(info.size<=0||info.size>FILE_LIMIT)throw new AppError('MEDIA_CACHE','单集缓存超过大小限制');
@@ -326,7 +398,58 @@ export class MediaCache {
    if(previous){await unlink(path.join(this.directory,previous.key+'.json')).catch(()=>{});await unlink(previous.file).catch(()=>{})}
    await this.trim();return this.result(entry);
   }catch(error){check(signal);if(error instanceof AppError)throw error;throw new AppError('MEDIA_CACHE','视频准备失败，请检查磁盘空间后重试当前集')}
-    finally{encoder?.stop();await encoder?.finished.catch(()=>{});release?.();if(!committed){if(job.ready)this.renewPlaybackWait(job);growing?.fail();job.ready=false;job.progressivePlayback=undefined}this.growing.delete(key);contentKey?.fill(0);if(downloaded){await unlink(input).catch(()=>{});await unlink(checkpoint).catch(()=>{})}const retained=await stat(input).catch(()=>null);if(retained?.size)this.partialBytes.set(partial+'.mp4',retained.size);else this.partialBytes.delete(partial+'.mp4');await unlink(working).catch(()=>{});if(!committed){await unlink(output).catch(()=>{});await unlink(metadata).catch(()=>{})}}
+  finally{
+   encoder?.stop();
+   await feed?.finish().catch(()=>{});
+   await encoder?.finished.catch(()=>{});
+   release?.();
+   job.processingActive=false;
+   if(!committed){
+    if(job.ready)this.renewPlaybackWait(job);
+    growing?.fail();
+    job.ready=false;
+    job.progressivePlayback=undefined;
+   }
+   this.growing.delete(key);
+   contentKey?.fill(0);
+   if(downloaded&&!committed){
+    await unlink(input).catch(()=>{});
+    await unlink(checkpoint).catch(()=>{});
+   }
+   if(!committed){
+    const retained=await stat(input).catch(()=>null);
+    if(retained?.size)this.partialBytes.set(partial+'.mp4',retained.size);
+    else this.partialBytes.delete(partial+'.mp4');
+    await unlink(working).catch(()=>{});
+    await unlink(output).catch(()=>{});
+    await unlink(metadata).catch(()=>{});
+   }
+  }
+ }
+ private async prepareFile(job:MediaJob,resource:Resource,input:string,output:string,key:Buffer|null,report:(activity:CacheActivity)=>void){
+  const signal=job.controller.signal;
+  report({stage:'waiting'});
+  const release=await this.processor(signal);
+  job.processingActive=true;
+  try{
+   check(signal);
+   const start=Date.now();
+   const progress=(percent:number)=>report({stage:'processing',percent});
+   const encode=(copy:boolean)=>this.transcode(input,output,key,resource.duration,signal,progress,copy);
+   progress(0);
+   if(['h264','avc1'].includes(resource.codec)){
+    try{
+     await encode(true);
+     if((await stat(output)).size>FILE_LIMIT)throw new AppError('MEDIA_DECODE','封装文件过大，改用兼容编码');
+    }catch(error){
+     check(signal);
+     if(!(error instanceof AppError)||error.code!=='MEDIA_DECODE')throw error;
+     progress(0);
+     await encode(false);
+    }
+   }else await encode(false);
+   this.options.diagnostics?.record({stage:'processing',code:'OK',ms:Date.now()-start});
+  }finally{release();job.processingActive=false}
  }
  private transcode(input:string,output:string,key:Buffer|null,duration:number,signal:AbortSignal,report:(percent:number)=>void,copy=false):Promise<void>{
   check(signal);
@@ -350,13 +473,12 @@ export class MediaCache {
  }
  private async trim(reclaim=false){
   const entries=[...this.entries.values()].sort((a,b)=>a.touched-b.touched);
-  const sizes=new Map<string,number>();let total=0;
-  for(const e of entries){const info=await stat(e.file).catch(()=>null);if(!info){this.entries.delete(e.episodeId);continue}sizes.set(e.episodeId,info.size);total+=info.size}
+  let total=entries.reduce((sum,entry)=>sum+entry.bytes,0);
   for(const e of entries){
    // Keep every episode of the opened work, including earlier episodes after a jump.
-   if(this.protectedIds.has(e.episodeId)||this.groups.some(group=>group.ids.includes(e.episodeId))||[...this.activeJobs].some(job=>job.id===e.episodeId)||!sizes.has(e.episodeId))continue;
+   if(this.protectedIds.has(e.episodeId)||this.groups.some(group=>group.ids.includes(e.episodeId))||[...this.activeJobs].some(job=>job.id===e.episodeId))continue;
    if(reclaim||total>CACHE_LIMIT||Date.now()-e.touched>86400000){
-    try{await unlink(e.file);await unlink(path.join(this.directory,e.key+'.json')).catch(()=>{});this.entries.delete(e.episodeId);total-=sizes.get(e.episodeId)!}catch{/* Windows may still have an old file open; retry on the next trim. */}
+    try{await unlink(e.file);await unlink(path.join(this.directory,e.key+'.json')).catch(()=>{});this.entries.delete(e.episodeId);total-=e.bytes}catch{/* Windows may still have an old file open; retry on the next trim. */}
    }
   }
  }

@@ -1,4 +1,5 @@
 import './playback-enhancements.css';
+import {EpisodePanel} from './EpisodePanel';
 import {nextSeason,episodeFinished,sleepExpired} from './season-continuation';
 import type {SleepPlan} from './season-continuation';
 import {playbackDuration,completedResumeResource} from './progressive-resume';
@@ -6,22 +7,50 @@ import {seekPosition,visiblePlaybackTime} from './seek-progress';
 import type {PlayerPreferences} from './player-preferences';
 import type {Recommendations as RecommendationData,VideoQuality} from '../shared/types';
 import {readPlaybackRate,savePlaybackRate,PLAYBACK_RATES,readPlayerPreferences,savePlayerPreferences,qualityChoices} from './player-preferences';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { CSSProperties, FormEvent, KeyboardEvent, ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { CSSProperties, FocusEvent, FormEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
 import type { Board, BufferState, CacheOverview, Catalog, Episode, Library, Playback, Progress, Result, Series, Work } from '../shared/types';
 import { formatTime, resumeTime, selectEpisode } from './playback-state';
 import {UpdateControl} from './UpdateControl';
 import {PlayerSurface,useFrameHandoff} from './PlayerSurface';
+import {PlaybackQueue,readPlaybackQueue,savePlaybackQueue} from './PlaybackQueue';
+import type {QueuedEpisode} from './PlaybackQueue';
+import {PlaybackWindow} from './PlaybackWindow';
+import {AudioOutputControl} from './AudioOutputControl';
 import {CacheProgress,cacheProgressText} from './CacheProgress';
 import {CacheCenter} from './CacheCenter';
+import {readCatalogPreview, saveCatalogPreview} from './catalog-preview';
 import {Recommendations} from './Recommendations';
 import {AppearanceDialog} from './Appearance';
 import {applyUiTheme,readUiTheme,saveUiTheme,themeOption} from './ui-theme';
 import type {UiTheme} from './ui-theme';
 
+function closeMenu(control: HTMLElement) {
+  const menu = control.closest('details');
+  if (!menu) return;
+  menu.open = false;
+  menu.querySelector('summary')?.focus();
+}
+
+function closeMenuOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
+  if (event.key !== 'Escape' || !event.currentTarget.open) return;
+  event.preventDefault();
+  closeMenu(event.currentTarget);
+}
+
+function closeMenuOnBlur(event: FocusEvent<HTMLDetailsElement>) {
+  if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+}
+
 let backgrounded=false;
-type View = 'discover' | 'favorites' | 'history' | 'search' | 'cache';
-type IconName = 'home' | 'heart' | 'clock' | 'search' | 'plus' | 'play' | 'pause' | 'back' | 'refresh' | 'close' | 'next' | 'previous' | 'volume' | 'muted' | 'fullscreen' | 'check' | 'arrow' | 'film' | 'link' | 'palette' | 'download';
+type View = 'discover' | 'favorites' | 'history' | 'search' | 'cache' | 'queue';
+interface DetailVisit {
+  id: string;
+  episodeId?: string;
+  startFirst?: boolean;
+  fromQueue?: boolean;
+}
+type IconName = 'home' | 'heart' | 'clock' | 'search' | 'plus' | 'play' | 'pause' | 'back' | 'refresh' | 'close' | 'next' | 'previous' | 'volume' | 'muted' | 'fullscreen' | 'check' | 'arrow' | 'film' | 'link' | 'palette' | 'download' | 'dice';
 const paths: Record<IconName, ReactNode> = {
   home: <><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z" /></>,
   heart: <path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z" />,
@@ -43,6 +72,7 @@ const paths: Record<IconName, ReactNode> = {
   film: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" /></>,
   link: <><path d="m10 13 4-4M8 15l-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0M16 9l1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(0 -1)" /></>,
   palette: <><path d="M12 3a9 9 0 1 0 0 18h1.4a2 2 0 0 0 1.5-3.3 2 2 0 0 1 1.5-3.3H18a3 3 0 0 0 3-3A9 9 0 0 0 12 3Z" /><circle cx="7.4" cy="11.4" r="1" /><circle cx="9.8" cy="7.5" r="1" /><circle cx="14.4" cy="7.2" r="1" /></>,
+  dice: <g transform="rotate(-12 12 12)"><rect x="3" y="3" width="18" height="18" rx="4"/><path strokeWidth="3" d="M8 8h.01m4 4h.01m4 4h.01"/></g>,
   download: <><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 21h16" /></>,
 };
 function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
@@ -64,7 +94,7 @@ function Cover({ work, className = '' }: { work: Work; className?: string }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [work.cover]);
   return <div className={`cover ${className}`}>
-    {work.cover && !failed ? <img src={work.cover} alt={`${work.title}封面`} loading="lazy" onError={() => setFailed(true)} /> : <div className="cover-placeholder"><Icon name="film" size={34} /><span>{work.title}</span></div>}
+    {work.cover && !failed ? <img src={work.cover} alt={`${work.title}封面`} loading={className==='spotlight-art'?'eager':'lazy'} onError={() => setFailed(true)} /> : <div className="cover-placeholder"><Icon name="film" size={34} /><span>{work.title}</span></div>}
   </div>;
 }
 function ErrorState({ message, onRetry, compact = false }: { message: string; onRetry: () => void; compact?: boolean }) {
@@ -79,7 +109,7 @@ function WorkCard({ work, onOpen, progress }: { work: Work; onOpen: () => void; 
     <div className="poster-wrap"><Cover work={work} /><span className="episode-badge">{work.total ? `${work.total}集` : '漫剧'}</span><div className="poster-hover"><span><Icon name="play" size={23} /></span></div>
       {progress && <div className="poster-progress"><i style={{ width: `${percent}%` }} /></div>}
     </div>
-    <h3>{work.title}</h3><p>{progress ? `看到第${progress.order}集 · ${formatTime(progress.time)}` : work.categories?.join(' / ') || '点击观看'}</p>
+    <h3>{work.title}</h3><p>{progress ? `看到第 ${progress.order} 集 · ${formatTime(progress.time)}` : work.categories?.join(' / ') || ''}</p>
   </button>;
 }
 
@@ -97,26 +127,36 @@ export default function App() {
   const [board, setBoard] = useState<Board>('recommend');
   const [heroIndex, setHeroIndex] = useState(0);
   const [query, setQuery] = useState('');
+  const searchInput=useRef<HTMLInputElement>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [loading, setLoading] = useState(true);
+  const [slowCatalog, setSlowCatalog] = useState(false);
   const [moreLoading, setMoreLoading] = useState(false);
   const [catalogError, setCatalogError] = useState('');
   const [moreError, setMoreError] = useState('');
   const [library, setLibrary] = useState<Library>(emptyLibrary);
   const [libraryError, setLibraryError] = useState('');
   const [libraryLoading, setLibraryLoading] = useState(true);
-  const [activeId, setActiveId] = useState<string | null>(null);
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
+  const [visits, setVisits] = useState<DetailVisit[]>([]);
+  const [browsing, setBrowsing] = useState(false);
+  const [detached, setDetached] = useState(false);
+  const [queue, setQueue] = useState(readPlaybackQueue);
+  const visit = visits.at(-1);
+  const activeId = browsing ? null : visit?.id ?? null;
+  const selectedEpisode = useRef<{id:string; episodeId:string} | null>(null);
+  const playerHost = useRef<HTMLDivElement>(null);
+  const listScroll = useRef(0);
+  const nextScroll = useRef<number | null>(null);
   const [preferences,setPreferences]=useState(readPlayerPreferences);
   const [sleep,setSleepState]=useState<SleepPlan>({kind:'off'});
   const sleepRef=useRef<SleepPlan>(sleep);
-  const [startFirst,setStartFirst]=useState<string|null>(null);
-  useEffect(()=>{if(!activeId)setStartFirst(null)},[activeId]);
   const changeSleep=(plan:SleepPlan)=>{sleepRef.current=plan;setSleepState(plan)};
   const canContinue=()=>!backgrounded&&!sleepExpired(sleepRef.current);
   const finishEpisode=()=>{const plan=episodeFinished(sleepRef.current);changeSleep(plan);return !backgrounded&&!sleepExpired(plan)};
   const changePreferences=(value:PlayerPreferences)=>{setPreferences(value);if(!savePlayerPreferences(value))notify('播放设置已应用，但未能保存。')};
-  useEffect(()=>{const tick=()=>{if(sleepRef.current.kind==='deadline'&&sleepExpired(sleepRef.current)){changeSleep({kind:'stopped'});document.querySelector('video')?.pause()}};const timer=window.setInterval(tick,500);document.addEventListener('visibilitychange',tick);return()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',tick)}},[]);
+  useEffect(()=>{const tick=()=>{if(sleepRef.current.kind==='deadline'&&sleepExpired(sleepRef.current)){changeSleep({kind:'stopped'});playerHost.current?.querySelector('video')?.pause()}};const timer=window.setInterval(tick,500);document.addEventListener('visibilitychange',tick);return()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',tick)}},[]);
   const session:PlaybackSession={preferences,onPreferences:changePreferences,sleep,onSleep:changeSleep,canContinue,finishEpisode,onManualPlay:()=>{if(sleepExpired(sleepRef.current))changeSleep({kind:'off'})}};
   const [rate, setRate] = useState(readPlaybackRate);
   const changeRate = (value: number) => { setRate(value); if (!savePlaybackRate(value)) notify('倍速已应用，但未能保存，重开软件后可能需要重新设置。'); };
@@ -128,18 +168,55 @@ export default function App() {
   const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [uiTheme,setUiTheme]=useState<UiTheme>(readUiTheme);
   const [appearanceOpen,setAppearanceOpen]=useState(false);
+  useEffect(()=>{
+    const focus=(event:globalThis.KeyboardEvent)=>{
+      if(event.ctrlKey&&event.key.toLowerCase()==='k'&&!importOpen&&!appearanceOpen&&!document.fullscreenElement){
+        event.preventDefault();searchInput.current?.select();searchInput.current?.focus();
+      }
+    };
+    window.addEventListener('keydown',focus);
+    return ()=>window.removeEventListener('keydown',focus);
+  },[importOpen,appearanceOpen]);
   const [cache,setCache]=useState<CacheOverview|null>(null);
   const [cacheError,setCacheError]=useState('');
+  const [cacheActive,setCacheActive]=useState(false);
+  const cacheVisible=view==='cache'&&!activeId;
   const refreshCache=useCallback(async()=>{try{setCache(await call(()=>window.desktop.cacheState()));setCacheError('')}catch(error){setCacheError(errorMessage(error))}},[]);
-  useEffect(()=>{let live=true,timer:number;const poll=async()=>{await refreshCache();if(live)timer=window.setTimeout(()=>void poll(),1000)};void poll();return()=>{live=false;window.clearTimeout(timer)}},[refreshCache]);
-  useEffect(()=>window.desktop.onBackground?.(hidden=>{backgrounded=hidden;if(hidden)document.querySelector('video')?.pause()}),[]);
+  useEffect(()=>{
+    let live=true,timer:number;
+    const poll=async()=>{
+      if(cacheVisible)await refreshCache();
+      else if(window.desktop.cacheActive){
+        const active=await window.desktop.cacheActive().catch(()=>undefined);
+        if(live&&active?.ok)setCacheActive(!!active.data);
+      }
+      if(live)timer=window.setTimeout(()=>void poll(),cacheVisible?1000:2500);
+    };
+    void poll();return()=>{live=false;window.clearTimeout(timer)};
+  },[cacheVisible,refreshCache]);
+  useEffect(()=>window.desktop.onBackground?.(hidden=>{backgrounded=hidden;if(hidden)playerHost.current?.querySelector('video')?.pause()}),[]);
   const requestId = useRef(0);
   const scrollArea = useRef<HTMLDivElement>(null);
   const notify = useCallback((message: string) => setToast(message), []);
+  useLayoutEffect(() => {
+    if (nextScroll.current === null) return;
+    scrollArea.current?.scrollTo({top: nextScroll.current,behavior:'instant'});
+    nextScroll.current = null;
+  }, [activeId]);
+  const playbackWindowChanged = useCallback((open: boolean) => {
+    setDetached(open);
+    if (!open) setBrowsing(false);
+  }, []);
+  const recordEpisode = useCallback((id: string, episodeId: string) => {
+    selectedEpisode.current = {id, episodeId};
+  }, []);
   useEffect(()=>{applyUiTheme(uiTheme)},[uiTheme]);
   const changeTheme=useCallback((value:UiTheme)=>{applyUiTheme(value);setUiTheme(value);if(!saveUiTheme(value))setToast('外观已切换，但未能保存。')},[]);
   const closeAppearance=useCallback(()=>setAppearanceOpen(false),[]);
-  useEffect(()=>{void call(()=>window.desktop.videoQuality(readPlayerPreferences().quality)).catch(error=>notify(`画质设置同步失败：${errorMessage(error)}`))},[notify]);
+  useEffect(()=>{
+    const quality=readPlayerPreferences().quality;
+    if(quality!=='auto')void call(()=>window.desktop.videoQuality(quality)).catch(error=>notify(`画质设置同步失败：${errorMessage(error)}`));
+  },[notify]);
   useEffect(() => {
     let allowClose = false;
     let closing = false;
@@ -160,18 +237,19 @@ export default function App() {
     setLibraryLoading(true); setLibraryError('');
     try { updateLibrary(await call(() => window.desktop.library())); }
     catch (error) { setLibraryError(errorMessage(error)); }
-    finally { setLibraryLoading(false); }
+    finally { setLibraryLoading(false); setLibraryLoaded(true); }
   }, [updateLibrary]);
   useEffect(() => { void loadLibrary(); }, [loadLibrary]);
-  const loadCatalog = useCallback(async (append = false) => {
+  const loadCatalog = useCallback(async (append = false, refresh = false) => {
     if (view !== 'discover' && view !== 'search') return;
     const token = ++requestId.current;
     if (append) { setMoreLoading(true); setMoreError(''); }
     else { setLoading(true); setCatalogError(''); setMoreError(''); setMoreLoading(false); setHeroIndex(0); }
     const offset = append ? catalog?.nextOffset || 0 : 0;
     try {
-      const value = await call(() => view === 'search' ? window.desktop.search(searchTerm, offset) : window.desktop.catalog(board, offset));
+      const value = await call(() => view === 'search' ? window.desktop.search(searchTerm, offset) : window.desktop.catalog(board, offset, refresh));
       if (token !== requestId.current) return;
+      if (view === 'discover' && !append) saveCatalogPreview(board, value);
       setCatalog(previous => append && previous ? { ...value, items: [...previous.items, ...value.items.filter(item => !previous.items.some(old => old.id === item.id))] } : value);
     } catch (error) {
       if (token !== requestId.current) return;
@@ -181,12 +259,19 @@ export default function App() {
     }
   }, [view, board, searchTerm, catalog?.nextOffset]);
   useEffect(() => {
-    setCatalog(null); scrollArea.current?.scrollTo({ top: 0 });
+    setCatalog(view === 'discover' ? readCatalogPreview(board) : null);
+    scrollArea.current?.scrollTo({ top: 0 });
     if (view === 'discover' || view === 'search') void loadCatalog();
     return () => { requestId.current++; };
     // A nextOffset update must not reload the first page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, board, searchTerm]);
+  useEffect(() => {
+    setSlowCatalog(false);
+    if (!loading || catalog) return;
+    const timer = window.setTimeout(() => setSlowCatalog(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [loading, catalog, view, board, searchTerm]);
   async function toggleFavorite(work: Work) {
     if (favoriteBusy) return;
     setFavoriteBusy(true);
@@ -195,10 +280,72 @@ export default function App() {
     catch (error) { notify(errorMessage(error)); }
     finally { setFavoriteBusy(false); }
   }
-  function navigate(next: View) { setActiveId(null); setView(next); if (next === 'favorites' || next === 'history') void loadLibrary(); }
+  function openVisit(next: DetailVisit, continuing = false) {
+    const retainTrail = !!activeId || continuing;
+    if (!continuing || !browsing) {
+      if (!activeId) listScroll.current = scrollArea.current?.scrollTop ?? 0;
+      if (activeId !== next.id) nextScroll.current = 0;
+      setBrowsing(false);
+    }
+    const selection = selectedEpisode.current;
+    setVisits(current => {
+      const previous = retainTrail ? current.at(-1) : undefined;
+      if (!previous) return [next];
+      if (previous.id === next.id) return [...current.slice(0, -1), next];
+      return [...current.slice(0, -1), {
+        ...previous,
+        episodeId: selection?.id === previous.id ? selection.episodeId : previous.episodeId,
+        startFirst: false,
+      }, next];
+    });
+  }
+  function closeDetail() {
+    if (detached) setBrowsing(true);
+    else setVisits([]);
+  }
+  const goBack = useCallback(() => {
+    if (visits.length > 1) {
+      nextScroll.current = 0;
+      setVisits(current => current.slice(0, -1));
+    } else {
+      nextScroll.current = listScroll.current;
+      if (detached) setBrowsing(true);
+      else setVisits([]);
+    }
+  }, [visits.length, detached]);
+  useEffect(() => {
+    if (!activeId) return;
+    const back = (event: globalThis.KeyboardEvent) => {
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        event.key === 'ArrowLeft' && !document.fullscreenElement) {
+        event.preventDefault();
+        goBack();
+      }
+    };
+    window.addEventListener('keydown', back);
+    return () => window.removeEventListener('keydown', back);
+  }, [activeId, goBack]);
+  function navigate(next: View) { closeDetail(); setView(next); if (next === 'favorites' || next === 'history') void loadLibrary(); }
+  function changeQueue(entries: QueuedEpisode[]) {
+    setQueue(entries);
+    if (!savePlaybackQueue(entries)) notify('播单未能保存，重开应用后可能丢失。');
+  }
+  function addToQueue(series: Series, episode: Episode) {
+    if (queue.some(item => item.episodeId === episode.id)) return;
+    changeQueue([...queue, {seriesId: series.id, episodeId: episode.id, title: series.title, order: episode.order}]);
+    notify('已加入播单');
+  }
+  function playQueued(item: QueuedEpisode, continuing = false) {
+    if (!continuing) session.onManualPlay();
+    openVisit({id: item.seriesId, episodeId: item.episodeId, startFirst: true, fromQueue: true}, continuing);
+  }
+  function leaveQueue() {
+    if (!visit?.fromQueue) return;
+    setVisits(current => [...current.slice(0, -1), {...visit, fromQueue: false}]);
+  }
   function submitSearch(event: FormEvent) {
     event.preventDefault(); const term = query.trim(); if (!term) return;
-    setActiveId(null); if (term === searchTerm && view === 'search') void loadCatalog();
+    closeDetail(); if (term === searchTerm && view === 'search') void loadCatalog();
     setSearchTerm(term); setView('search');
   }
   async function importWork(event: FormEvent) {
@@ -207,7 +354,7 @@ export default function App() {
     try {
       const series = await call(() => window.desktop.importShare(shareText.trim()));
       updateLibrary(await call(() => window.desktop.favorite(series, true)));
-      setImportOpen(false); setShareText(''); setActiveId(series.id); notify('导入成功，已加入收藏');
+      setImportOpen(false); setShareText(''); openVisit({id: series.id}); notify('导入成功，已加入收藏');
     } catch (error) { setImportError(errorMessage(error)); }
     finally { setImporting(false); }
   }
@@ -217,12 +364,18 @@ export default function App() {
     window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler);
   }, [importOpen, importing]);
   const heading = view === 'favorites' ? '我的收藏' : view === 'history' ? '继续你的故事' : `“${searchTerm}”的搜索结果`;
-  const subheading = view === 'favorites' ? '喜欢的故事，都在这里。' : view === 'history' ? '从上次停下的地方，继续看。' : '找到下一部想看的漫剧。';
-  const featuredWorks = !loading && !catalogError && view === 'discover' ? catalog?.items.slice(0, 3) || [] : [];
-  const spotlight = featuredWorks[heroIndex] || featuredWorks[0];
+  const subheading = view === 'favorites' ? '喜欢的故事，都在这里。' : view === 'history' ? '从上次停下的地方，继续看。' : catalog?.items.length?`已显示 ${catalog.items.length} 部作品`:'按剧名搜索';
+  const choices=view==='discover'?catalog?.items??[]:[];
+  const featuredWorks=choices.slice(0,3);
+  const spotlight=choices[heroIndex]??choices[0];
+  function surprise(){
+    const unseen=choices.filter(item=>item!==spotlight&&!library.history.some(entry=>entry.seriesId===item.id));
+    const pool=unseen.length?unseen:choices.filter(item=>item!==spotlight);
+    setHeroIndex(choices.indexOf(pool[Math.floor(Math.random()*pool.length)]));
+  }
   const spotlightFavorite = spotlight && library.favorites.some(item => item.id === spotlight.id);
   const list = view === 'favorites' ? library.favorites : view === 'history' ? library.history.map(item => item.work) : catalog?.items || [];
-  const cacheRunning = !!cache?.tasks.some(task => !task.paused && task.state.status !== 'complete');
+  const cacheRunning = cacheVisible ? !!cache?.tasks.some(task => !task.paused && task.state.status !== 'complete') : cacheActive;
   return <div className="app-shell">
     {uiTheme === 'neon' && <aside className="theme-rail" aria-label="主要导航">
       <button className="rail-logo" onClick={() => navigate('discover')} aria-label="发现" title="返回首页"><span>漫</span></button>
@@ -230,42 +383,72 @@ export default function App() {
         <button className={view === 'discover' ? 'active' : ''} aria-current={view === 'discover' ? 'page' : undefined} onClick={() => navigate('discover')}><Icon name="home" size={19} /><span>发现</span></button>
         <button className={view === 'favorites' ? 'active' : ''} aria-current={view === 'favorites' ? 'page' : undefined} onClick={() => navigate('favorites')}><Icon name="heart" size={19} /><span>收藏</span></button>
         <button className={view === 'history' ? 'active' : ''} aria-current={view === 'history' ? 'page' : undefined} onClick={() => navigate('history')}><Icon name="clock" size={19} /><span>历史</span></button>
+        <button className={view === 'queue' ? 'active' : ''} aria-current={view === 'queue' ? 'page' : undefined} onClick={() => navigate('queue')}><Icon name="film" size={19} /><span>播单</span></button>
         <button className={view === 'cache' ? 'active' : ''} aria-current={view === 'cache' ? 'page' : undefined} onClick={() => navigate('cache')}><Icon name="download" size={19} /><span>缓存</span>{cacheRunning && <i className="rail-dot" />}</button>
       </nav>
-      <div className="rail-bottom">
-        <button onClick={() => { setImportError(''); setImportOpen(true); }}><Icon name="link" size={18} /><span>导入</span></button>
-        <button className={appearanceOpen ? 'active' : ''} onClick={() => setAppearanceOpen(true)}><Icon name="palette" size={18} /><span>外观</span></button>
-      </div>
     </aside>}
     <div className="workspace">
       <header className="topbar">
-        <button className="brand" onClick={() => navigate('discover')} aria-label="发现" title="返回首页">漫剧</button>
-        <nav className="board-tabs" role="tablist" aria-label="漫剧榜单">{([['recommend', '推荐', '推荐榜'], ['hot', '热播', '热播榜'], ['new', '新剧', '新剧榜']] as const).map(([key, label, accessibleLabel]) => <button key={key} role="tab" aria-label={accessibleLabel} aria-selected={view === 'discover' && !activeId && board === key} className={view === 'discover' && !activeId && board === key ? 'selected' : ''} onClick={() => { setActiveId(null); setView('discover'); setBoard(key); }}>{label}</button>)}</nav>
-        <form className="search-box" onSubmit={submitSearch}><Icon name="search" size={18} /><input value={query} onChange={event => setQuery(event.target.value)} aria-label="搜索漫剧名称" placeholder="搜索漫剧" maxLength={200} /><button type="submit" aria-label="搜索" title="搜索"><Icon name="arrow" size={16} /></button></form>
+        <button className="brand" onClick={() => navigate('discover')} aria-label="发现" title="返回首页">
+          {uiTheme==='paper'&&<svg viewBox="0 0 40 40" width="35" height="35" aria-hidden="true">
+            <path fill="currentColor" d="M20 8C1-1-4 29 13 36c3 1 5-1 7-1s4 2 7 1C44 29 39-1 20 8Z"/>
+            <path fill="currentColor" d="M20 6Q24-2 33 1Q29 7 20 6"/>
+            <path fill="white" d="M16 14q0-2 2-1l10 7q2 1 0 2l-10 7q-2 1-2-1Z"/>
+          </svg>}漫剧</button>
+        <nav className="board-tabs" role="tablist" aria-label="漫剧榜单">{([['recommend', '推荐', '推荐榜'], ['hot', '热播', '热播榜'], ['new', '新剧', '新剧榜']] as const).map(([key, label, accessibleLabel]) => <button key={key} role="tab" aria-label={accessibleLabel} aria-selected={view === 'discover' && !activeId && board === key} className={view === 'discover' && !activeId && board === key ? 'selected' : ''} onClick={() => { navigate('discover'); setBoard(key); }}>{label}</button>)}</nav>
+        <form className="search-box" onSubmit={submitSearch}><Icon name="search" size={18} /><input ref={searchInput} value={query} onChange={event => setQuery(event.target.value)} aria-label="搜索漫剧名称" placeholder="搜索剧名或关键词" maxLength={60} />{!query&&uiTheme==='paper'&&<kbd>Ctrl K</kbd>}<button type="submit" aria-label="搜索" title="搜索"><Icon name="arrow" size={16} /></button></form>
         <button className="top-import" aria-label="导入分享" onClick={() => { setImportError(''); setImportOpen(true); }}><Icon name="link" size={17} /><span>导入链接</span></button>
-        <nav className="library-nav" aria-label="个人记录"><button className={view === 'favorites' && !activeId ? 'active' : ''} aria-label="我的收藏" onClick={() => navigate('favorites')}>收藏</button><button className={view === 'history' && !activeId ? 'active' : ''} aria-label="观看历史" onClick={() => navigate('history')}>历史</button></nav>
-        <button className="diagnostic-button" onClick={()=>void call(()=>window.desktop.exportDiagnostics()).then(result=>{if(result.saved)notify('诊断信息已导出')}).catch(error=>notify(errorMessage(error)))}>导出诊断</button><UpdateControl/>
-        <button className={`appearance-button ${uiTheme !== 'paper' ? 'has-theme' : ''}`} onClick={() => setAppearanceOpen(true)} aria-label={`外观设置，当前${themeOption(uiTheme).name}`} title="外观设置"><Icon name="palette" size={17} /><span>外观</span>{uiTheme !== 'paper' && <i />}</button>
+        <nav className="library-nav" aria-label="个人记录"><button className={view === 'favorites' && !activeId ? 'active' : ''} aria-label="我的收藏" onClick={() => navigate('favorites')}>{uiTheme==='paper'&&<Icon name="heart" size={16}/>}收藏</button><button className={view === 'history' && !activeId ? 'active' : ''} aria-label="观看历史" onClick={() => navigate('history')}>{uiTheme==='paper'&&<Icon name="clock" size={16}/>}历史</button><button className={view === 'queue' && !activeId ? 'active' : ''} aria-current={view === 'queue' && !activeId ? 'page' : undefined} onClick={() => navigate('queue')}>播单</button></nav>
         <button className={`cache-nav ${view==='cache'&&!activeId?'active':''}`} onClick={()=>navigate('cache')} aria-label="缓存中心">缓存{cacheRunning&&<i/>}</button>
+        <UpdateControl/>
+        <details className="app-tools" onKeyDown={closeMenuOnEscape} onBlur={closeMenuOnBlur}>
+          <summary>更多</summary>
+          <div className="app-tools-panel">
+            <button aria-label={`外观设置，当前${themeOption(uiTheme).name}`} onClick={event => {
+              closeMenu(event.currentTarget);
+              setAppearanceOpen(true);
+            }}><Icon name="palette" size={16}/>外观设置</button>
+            <button onClick={event => {
+              closeMenu(event.currentTarget);
+              void call(() => window.desktop.exportDiagnostics())
+                .then(result => { if (result.saved) notify('诊断信息已导出'); })
+                .catch(error => notify(errorMessage(error)));
+            }}><Icon name="download" size={16}/>导出诊断</button>
+          </div>
+        </details>
       </header>
       <main className="content-scroll" ref={scrollArea}>
-        {activeId ? <Detail session={session} startFirst={startFirst===activeId} onOpen={(id,first=false)=>{setStartFirst(first?id:null);setActiveId(id)}} rate={rate} onRateChange={changeRate} id={activeId} library={library} onLibrary={updateLibrary} onFavorite={toggleFavorite} favoriteBusy={favoriteBusy} onBack={() => setActiveId(null)} notify={notify} /> : view==='cache'?<CacheCenter state={cache} error={cacheError} onRefresh={()=>void refreshCache()} onOpen={setActiveId} favorites={library.favorites}/>:<div className={`catalog-page ${view === 'discover' ? 'discover-page' : ''}`}>
+        {visit && <div hidden={browsing}>
+          <Detail visit={visit} session={session} onOpen={openVisit} rate={rate} onRateChange={changeRate}
+            library={library} libraryLoaded={libraryLoaded} onLibrary={updateLibrary} onFavorite={toggleFavorite} favoriteBusy={favoriteBusy}
+            onBack={goBack} notify={notify} onEpisodeSelected={recordEpisode}
+            queue={queue} onAddToQueue={addToQueue} onPlayQueued={playQueued} onLeaveQueue={leaveQueue}
+            playerHost={playerHost} theme={uiTheme} onWindowChange={playbackWindowChanged}/>
+        </div>}
+        {!activeId && (view === 'queue' ? <PlaybackQueue entries={queue} onChange={changeQueue} onPlay={playQueued}/>
+          : view==='cache'?<CacheCenter state={cache} error={cacheError} onRefresh={()=>void refreshCache()} onOpen={id => openVisit({id})} favorites={library.favorites}/>:<div className={`catalog-page ${view === 'discover' ? 'discover-page' : ''}`}>
           {view !== 'discover' && <div className="page-heading"><div><h1>{heading}</h1><p>{subheading}</p></div>{view === 'search' && <button className="refresh-button" onClick={() => void loadCatalog()} disabled={loading}><Icon name="refresh" size={17} />刷新</button>}</div>}
           {spotlight && <section className="spotlight" aria-label="作品推荐">
             <Cover work={spotlight} className="spotlight-art" />
-            <div className="spotlight-copy"><span className="featured-label">{spotlight.categories?.join(' · ') || (board === 'hot' ? '热门故事' : board === 'new' ? '新鲜上线' : '推荐开看')}</span><h2>{spotlight.title}</h2><div className="spotlight-meta">{spotlight.total ? `全${spotlight.total}集` : '漫剧'}</div><p>{spotlight.description || '打开这个故事，精彩即将开始。'}</p><div className="spotlight-actions"><button className="primary-button" aria-label="立即观看" onClick={() => setActiveId(spotlight.id)}><Icon name="play" size={18} />播放</button><button className={`secondary-button ${spotlightFavorite ? 'is-favorite' : ''}`} disabled={favoriteBusy} onClick={() => void toggleFavorite(spotlight)}><Icon name="heart" size={17} />{spotlightFavorite ? '已收藏' : '收藏'}</button></div></div>
-            {featuredWorks.length > 1 && <div className="hero-pagination" aria-label="切换推荐作品">{featuredWorks.map((work, index) => <button key={work.id} aria-label={`切换推荐作品${index + 1}`} aria-pressed={spotlight.id === work.id} title={work.title} className={spotlight.id === work.id ? 'selected' : ''} onClick={() => setHeroIndex(index)}><span /></button>)}</div>}
+            <div className="spotlight-copy"><span className="featured-label">{board==='hot'?'人气热播':board==='new'?'新剧首映':'今日精选'}<i/> {spotlight.total?`全${spotlight.total}集`:'漫剧'}</span><h2>{spotlight.title}</h2>{spotlight.categories?.length?<div className="spotlight-meta">{spotlight.categories.join(' · ')}</div>:null}<p>{spotlight.description || '打开这个故事，精彩即将开始。'}</p><div className="spotlight-actions"><button className="primary-button" aria-label="立即观看" onClick={() => openVisit({id:spotlight.id})}><Icon name="play" size={18} />立即观看</button><button className={`secondary-button ${spotlightFavorite ? 'is-favorite' : ''}`} disabled={favoriteBusy} onClick={() => void toggleFavorite(spotlight)}><Icon name="heart" size={17} />{spotlightFavorite ? '已收藏' : '收藏'}</button>
+              {choices.length>1&&<button className="surprise" onClick={surprise} title="从当前榜单中优先挑选还没看过的作品"><Icon name="dice" size={18}/>随心选剧</button>}</div></div>
+            {featuredWorks.length > 1 && <div className="hero-pagination" aria-label="切换推荐作品">{featuredWorks.map((work, index) => <button key={work.id} aria-label={`切换推荐作品${index + 1}`} aria-pressed={spotlight.id === work.id} title={work.title} className={spotlight.id === work.id ? 'selected' : ''} onClick={() => setHeroIndex(index)}>{uiTheme==='paper'?<Cover work={work}/>:<span />}</button>)}</div>}
           </section>}
           <div className="catalog-body">
-          {view === 'discover' && <section className="resume-section" aria-label="继续观看"><div className="section-heading"><h2>继续观看</h2><span className="section-rule" /><button className="text-button" onClick={() => navigate('history')}>全部历史<Icon name="arrow" size={14} /></button></div>{libraryLoading ? <p className="resume-empty">正在读取观看记录…</p> : libraryError ? <div className="resume-empty" role="alert">{libraryError}<button className="text-button" onClick={() => void loadLibrary()}>重新尝试</button></div> : library.history.length ? <div className="resume-grid">{library.history.slice(0, 3).map(progress => <ResumeCard key={progress.seriesId} progress={progress} onOpen={() => setActiveId(progress.seriesId)} />)}</div> : <p className="resume-empty">开始观看一部漫剧，下次就能从这里继续。</p>}</section>}
-          {view === 'discover' && <div className="section-heading"><h2>{loading ? '正在寻找好故事' : catalog?.label || '精选漫剧'}</h2><span className="section-rule" /><button className="refresh-button" onClick={() => void loadCatalog()} disabled={loading}><Icon name="refresh" size={16} />刷新</button></div>}
-          {(view === 'discover' || view === 'search') && loading ? <div className="skeleton-grid" aria-label="正在加载漫剧" aria-busy="true">{Array.from({ length: 10 }, (_, index) => <div className="skeleton-card" key={index}><div /><i /><span /></div>)}</div> : catalogError && (view === 'discover' || view === 'search') ? <ErrorState message={catalogError} onRetry={() => void loadCatalog()} /> : (view === 'favorites' || view === 'history') && libraryLoading ? <div className="center-loading"><span className="spinner" /><p>正在整理你的漫剧…</p></div> : libraryError && (view === 'favorites' || view === 'history') ? <ErrorState message={libraryError} onRetry={() => void loadLibrary()} /> : <>
-            {list.length > 0 ? <>{view !== 'discover' && <div className="section-heading"><h2>{view === 'search' ? '搜索结果' : view === 'favorites' ? '已收藏的漫剧' : '最近观看'}</h2><span>{list.length}部漫剧</span></div>}<div className="work-grid">{list.map(work => <WorkCard key={work.id} work={work} progress={view === 'history' ? library.history.find(item => item.seriesId === work.id) : undefined} onOpen={() => setActiveId(work.id)} />)}</div></> : <EmptyState icon={view === 'favorites' ? 'heart' : view === 'history' ? 'clock' : 'search'} title={view === 'favorites' ? '收藏你的第一部漫剧' : view === 'history' ? '故事还没开始' : view === 'search' ? '没有找到相关漫剧' : '暂时没有推荐内容'} description={view === 'favorites' ? '在作品页面点击收藏，或导入一条分享内容。' : view === 'history' ? '看过的漫剧会出现在这里，随时接着看。' : view === 'search' ? '换一个剧名或关键词，再试试。' : '点击刷新，再来看看。'} action={view === 'favorites' || view === 'history' ? <button className="primary-button" onClick={() => navigate('discover')}>去发现<Icon name="arrow" size={16} /></button> : undefined} />}
-            {(view === 'discover' || view === 'search') && catalog?.hasMore && <div className="load-more">{moreError && <p role="alert">{moreError}</p>}<button className="secondary-button" disabled={moreLoading} onClick={() => void loadCatalog(true)}>{moreLoading ? <><span className="spinner small" />正在加载…</> : moreError ? '重新加载' : '发现更多'}{!moreLoading && <Icon name="arrow" size={16} />}</button></div>}
+          {view === 'discover' && !!(library.history.length||libraryError) && <section className="resume-section" aria-label="继续观看"><div className="section-heading"><h2>继续观看</h2><span className="section-rule" /><button className="text-button" onClick={() => navigate('history')}>全部历史<Icon name="arrow" size={14} /></button></div>{libraryLoading ? <p className="resume-empty">正在读取观看记录…</p> : libraryError ? <div className="resume-empty" role="alert">{libraryError}<button className="text-button" onClick={() => void loadLibrary()}>重新尝试</button></div> : library.history.length ? <div className="resume-grid">{library.history.slice(0, 3).map(progress => <ResumeCard key={progress.seriesId} progress={progress} onOpen={() => openVisit({id:progress.seriesId})} />)}</div> : <p className="resume-empty">开始观看一部漫剧，下次就能从这里继续。</p>}</section>}
+          {view === 'discover' && <div className="section-heading"><h2>{catalog?.label || '精选漫剧'}</h2><span className="section-rule" /><button className="refresh-button" onClick={() => void loadCatalog(false, true)} disabled={loading}><Icon name="refresh" size={16} />刷新</button></div>}
+          {(view === 'discover' || view === 'search') && (catalog ? loading || catalogError : slowCatalog) && <p className="catalog-status" role="status">
+            {catalog
+              ? loading ? '正在更新，当前列表仍可使用…' : view === 'discover' ? '更新失败，正在显示上次的榜单。' : '更新失败，正在显示上次的搜索结果。'
+              : view === 'discover' ? '榜单连接较慢。可以搜索剧名，或从观看记录继续。' : '搜索连接较慢，请稍候。'}
+          </p>}
+          {(view === 'discover' || view === 'search') && loading && !catalog ? <div className="skeleton-grid" aria-label="正在加载漫剧" aria-busy="true">{Array.from({ length: 10 }, (_, index) => <div className="skeleton-card" key={index}><div /><i /><span /></div>)}</div> : catalogError && !catalog && (view === 'discover' || view === 'search') ? <ErrorState message={catalogError} onRetry={() => void loadCatalog(false, true)} /> : (view === 'favorites' || view === 'history') && libraryLoading ? <div className="center-loading"><span className="spinner" /><p>正在整理你的漫剧…</p></div> : libraryError && (view === 'favorites' || view === 'history') ? <ErrorState message={libraryError} onRetry={() => void loadLibrary()} /> : <>
+            {list.length > 0 ? <>{(view === 'favorites'||view === 'history') && <div className="section-heading"><h2>{view === 'favorites' ? '已收藏的漫剧' : '最近观看'}</h2><span>{list.length}部漫剧</span></div>}<div className="work-grid">{list.map(work => <WorkCard key={work.id} work={work} progress={library.history.find(item => item.seriesId === work.id)} onOpen={() => openVisit({id:work.id})} />)}</div></> : <EmptyState icon={view === 'favorites' ? 'heart' : view === 'history' ? 'clock' : 'search'} title={view === 'favorites' ? '收藏你的第一部漫剧' : view === 'history' ? '故事还没开始' : view === 'search' ? '没有找到相关漫剧' : '暂时没有推荐内容'} description={view === 'favorites' ? '在作品页面点击收藏，或导入一条分享内容。' : view === 'history' ? '看过的漫剧会出现在这里，随时接着看。' : view === 'search' ? '换一个剧名或关键词，再试试。' : '点击刷新，再来看看。'} action={view === 'favorites' || view === 'history' ? <button className="primary-button" onClick={() => navigate('discover')}>去发现<Icon name="arrow" size={16} /></button> : undefined} />}
+            {(view === 'discover' || view === 'search') && catalog?.hasMore && <div className="load-more">{moreError && <p role="alert">{moreError}</p>}<button className="secondary-button" disabled={loading || moreLoading} onClick={() => void loadCatalog(true)}>{moreLoading ? <><span className="spinner small" />正在加载…</> : moreError ? '重新加载' : '发现更多'}{!moreLoading && <Icon name="arrow" size={16} />}</button></div>}
           </>}
           <footer className="page-footer"><span>好故事，值得慢慢看</span><span>自动检查更新 · 顶部「更新」查看</span></footer>
           </div>
-        </div>}
+        </div>)}
       </main>
     </div>
     {importOpen && <div className="modal-backdrop" onClick={event => { if (event.target === event.currentTarget && !importing) setImportOpen(false); }}><section className="import-modal" role="dialog" aria-modal="true" aria-labelledby="import-title"><button className="modal-close icon-button" aria-label="关闭导入" disabled={importing} onClick={() => setImportOpen(false)}><Icon name="close" /></button><div className="modal-icon"><Icon name="plus" size={27} /></div><h2 id="import-title">把好故事带回来</h2><p>粘贴红果漫剧的分享文本或链接，导入后会自动加入收藏。</p><form onSubmit={importWork}><textarea autoFocus placeholder="在这里粘贴分享内容或链接…" value={shareText} onChange={event => setShareText(event.target.value)} maxLength={10000} disabled={importing} aria-label="分享文本或链接" />{importError && <p className="inline-error" role="alert">{importError}</p>}<button className="primary-button full-width" type="submit" disabled={!shareText.trim() || importing}>{importing ? <><span className="spinner small" />正在找到这部漫剧…</> : <><Icon name="plus" size={18} />导入并收藏</>}</button></form></section></div>}
@@ -287,21 +470,69 @@ function SleepControl({session}:{session:PlaybackSession}){
  <option value="episodes-1">播完当前集</option><option value="episodes-2">再播完 2 集</option><option value="episodes-3">再播完 3 集</option><option value="episodes-4">再播完 4 集</option><option value="episodes-5">再播完 5 集</option>
  </select></label>;
 }
-function Detail({ session,startFirst,onOpen, rate, onRateChange, id, library, onLibrary, onFavorite, favoriteBusy, onBack, notify }: {session:PlaybackSession;startFirst:boolean; onOpen:(id:string,first?:boolean)=>void; rate: number; onRateChange: (rate: number) => void; id: string; library: Library; onLibrary: (library: Library) => void; onFavorite: (work: Work) => void; favoriteBusy: boolean; onBack: () => void; notify: (message: string) => void }) {
- const [series,setSeries]=useState<Series|null>(null),[episode,setEpisode]=useState<Episode|null>(null);
+interface DetailProps {
+  visit: DetailVisit;
+  session: PlaybackSession;
+  onOpen: (visit: DetailVisit, continuing?: boolean) => void;
+  rate: number;
+  onRateChange: (rate: number) => void;
+  library: Library;
+  libraryLoaded: boolean;
+  onLibrary: (library: Library) => void;
+  onFavorite: (work: Work) => void;
+  favoriteBusy: boolean;
+  onBack: () => void;
+  notify: (message: string) => void;
+  onEpisodeSelected: (id: string, episodeId: string) => void;
+  queue: QueuedEpisode[];
+  onAddToQueue: (series: Series, episode: Episode) => void;
+  onPlayQueued: (item: QueuedEpisode, continuing?: boolean) => void;
+  onLeaveQueue: () => void;
+  playerHost: RefObject<HTMLDivElement | null>;
+  theme: UiTheme;
+  onWindowChange: (open: boolean) => void;
+}
+
+function Detail({visit, session, onOpen, rate, onRateChange, library, libraryLoaded, onLibrary, onFavorite, favoriteBusy, onBack, notify,
+  onEpisodeSelected, queue, onAddToQueue, onPlayQueued, onLeaveQueue, playerHost, theme, onWindowChange}: DetailProps) {
+ const {id, episodeId: requestedEpisode, startFirst, fromQueue} = visit;
+ const [loadedSeries,setSeries]=useState<Series|null>(null);
+ const [selection,setSelection]=useState<{seriesId:string; episode:Episode|null}>();
+ const series = loadedSeries?.id === id ? loadedSeries : null;
+ const episode = selection?.seriesId === id ? selection.episode : undefined;
  const [loading,setLoading]=useState(true),[error,setError]=useState(''),[reload,setReload]=useState(0);
+ const lastReload=useRef(0);
  const [buffer,setBuffer]=useState<BufferState|null>(null),[bufferError,setBufferError]=useState(''),[bufferRetry,setBufferRetry]=useState(0);
- const [sortDescending,setSortDescending]=useState(false);
+ const lastBufferRetry=useRef(0);
+ const bufferQuality=session.preferences.quality;
  const [related,setRelated]=useState<RecommendationData|null>(null),[relatedError,setRelatedError]=useState(''),[relatedLoading,setRelatedLoading]=useState(true),[relatedRetry,setRelatedRetry]=useState(0);
  const [ended,setEnded]=useState(false),[pendingEnd,setPendingEnd]=useState(false);
  const sessionRef=useRef(session);sessionRef.current=session;
- const prefetched=useRef(new Set<string>());
+ const prefetch=session.preferences.autoNext&&!fromQueue&&session.sleep.kind!=='stopped'&&
+  !(session.sleep.kind==='episodes'&&session.sleep.remaining===1);
+ const positions = useRef(new Map<string, number>());
+ const recordPosition = useCallback((episodeId: string, time: number) => {
+   positions.current.set(episodeId, time);
+ }, []);
  const libraryRef=useRef(library);libraryRef.current=library;
  useEffect(()=>{
-  let live=true;setLoading(true);setError('');setEpisode(null);setSeries(null);setEnded(false);setPendingEnd(false);setBuffer(null);
-  void call(()=>window.desktop.series(id)).then(value=>{if(!live)return;const ordered={...value,episodes:[...value.episodes].sort((a,b)=>a.order-b.order)};setSeries(ordered);setEpisode(selectEpisode(ordered.episodes,startFirst?undefined:libraryRef.current.history.find(item=>item.seriesId===id)?.episodeId)||null)}).catch(error=>{if(live)setError(errorMessage(error))}).finally(()=>{if(live)setLoading(false)});
+  const refresh=reload!==lastReload.current;
+  lastReload.current=reload;
+  let live=true;setLoading(true);setError('');setSeries(null);setSelection(undefined);setEnded(false);setPendingEnd(false);setBuffer(null);
+  void call(()=>window.desktop.series(id,refresh)).then(value=>{
+    if (live) setSeries({...value, episodes: [...value.episodes].sort((a, b) => a.order - b.order)});
+  }).catch(error=>{if(live)setError(errorMessage(error))}).finally(()=>{if(live)setLoading(false)});
   return()=>{live=false};
- },[id,reload,startFirst]);
+ },[id,reload]);
+ useEffect(() => {
+   if (!series || (!startFirst && !requestedEpisode && !libraryLoaded)) return;
+   const savedEpisode = startFirst || requestedEpisode ? undefined : libraryRef.current.history.find(item => item.seriesId === id)?.episodeId;
+   const selected = selectEpisode(series.episodes, requestedEpisode ?? savedEpisode) ?? null;
+   setSelection({seriesId: id, episode: selected});
+   setEnded(false);
+   setPendingEnd(false);
+   if (selected) onEpisodeSelected(id, selected.id);
+ }, [id, series, requestedEpisode, startFirst, libraryLoaded, onEpisodeSelected]);
  useEffect(()=>{
   let live=true;setRelated(null);setRelatedLoading(true);setRelatedError('');
   void call(()=>window.desktop.recommendations(id,relatedRetry>0)).then(value=>{if(live)setRelated(value)}).catch(error=>{if(live)setRelatedError(errorMessage(error))}).finally(()=>{if(live)setRelatedLoading(false)});
@@ -309,45 +540,107 @@ function Detail({ session,startFirst,onOpen, rate, onRateChange, id, library, on
  },[id,relatedRetry]);
  const index=series?.episodes.findIndex(item=>item.id===episode?.id)??-1;
  const immediate=series&&related?nextSeason(series,related.seasons.map(item=>item.work)):undefined;
- useEffect(()=>{if(!immediate||prefetched.current.has(immediate.id))return;prefetched.current.add(immediate.id);void call(()=>window.desktop.cacheAdd(immediate.id)).catch(()=>{prefetched.current.delete(immediate.id)})},[immediate?.id]);
  useEffect(()=>{
   if(!pendingEnd||relatedLoading||!series||series.id!==id)return;
   setPendingEnd(false);
-  if(immediate&&session.preferences.autoNext&&session.canContinue()&&!relatedError){onOpen(immediate.id,true)}
+  if(immediate&&session.preferences.autoNext&&session.canContinue()&&!relatedError){onOpen({id:immediate.id,startFirst:true},true)}
  },[pendingEnd,relatedLoading,relatedError,immediate?.id,session.preferences.autoNext,session.sleep,id]);
  useEffect(()=>{
   if(!series||index<0)return;
   let live=true,timer:number|undefined;setBuffer(null);setBufferError('');
-  const refresh=async()=>{try{const state=await call(()=>window.desktop.bufferState());if(live){setBuffer(state);setBufferError('')}}catch(error){if(live)setBufferError(errorMessage(error))}};
+  const retry=bufferRetry!==lastBufferRetry.current;
+  lastBufferRetry.current=bufferRetry;
+  const refresh=async()=>{
+   try{const state=await call(()=>window.desktop.bufferState());if(live){setBuffer(state);setBufferError('')}}
+   catch(error){if(live)setBufferError(errorMessage(error))}
+   if(live)timer=window.setTimeout(()=>void refresh(),1000);
+  };
   const ordered=[...series.episodes.slice(index),...series.episodes.slice(0,index)].map(item=>item.id);
-  void(async()=>{await call(()=>window.desktop.videoQuality(sessionRef.current.preferences.quality));if(!live)return;await call(()=>window.desktop.bufferEpisodes(ordered));if(bufferRetry)await call(()=>window.desktop.retryBuffer());if(!live)return;await refresh();if(live)timer=window.setInterval(()=>void refresh(),1000)})().catch(error=>{if(live)setBufferError(errorMessage(error))});
-  return()=>{live=false;window.clearInterval(timer)};
- },[series,index,bufferRetry]);
+  void (async()=>{
+   const initial=await call(()=>window.desktop.bufferEpisodes(ordered,bufferQuality,prefetch&&index+1<series.episodes.length?1:0));
+   if(!live)return;
+   const state=retry?await call(()=>window.desktop.retryBuffer()):initial;
+   if(!live)return;
+   setBuffer(state);
+   timer=window.setTimeout(()=>void refresh(),1000);
+  })().catch(error=>{if(live)setBufferError(errorMessage(error))});
+  return()=>{live=false;window.clearTimeout(timer)};
+ },[series,index,bufferRetry,bufferQuality,prefetch]);
  useEffect(()=>()=>{void call(()=>window.desktop.bufferEpisodes([])).catch(()=>{})},[]);
- const choose=(item:Episode)=>{setEnded(false);setPendingEnd(false);setEpisode(item)};
+ const choose = (item: Episode) => {
+   setEnded(false);
+   setPendingEnd(false);
+   setSelection({seriesId: id, episode: item});
+   onEpisodeSelected(id, item.id);
+ };
+ const selectManually = (item: Episode) => {
+   session.onManualPlay();
+   onLeaveQueue();
+   choose(item);
+ };
  const next=()=>{if(series&&index>=0&&index<series.episodes.length-1)choose(series.episodes[index+1])};
+ const queueIndex = fromQueue ? queue.findIndex(item => item.episodeId === (episode?.id ?? requestedEpisode)) : -1;
+ const previousQueued = queueIndex > 0 ? queue[queueIndex - 1] : undefined;
+ const nextQueued = queueIndex >= 0 ? queue[queueIndex + 1] : undefined;
+ const skipQueued = nextQueued && <button className="secondary-button" onClick={() => {
+   session.onManualPlay(); onPlayQueued(nextQueued, true);
+ }}>播放播单下一条</button>;
  const finished=()=>{
   if(index<0||!series||series.id!==id)return;
-  const allowed=sessionRef.current.finishEpisode();
-  if(index<series.episodes.length-1){if(allowed&&sessionRef.current.preferences.autoNext)next();return}
-  setEnded(true);setPendingEnd(allowed&&sessionRef.current.preferences.autoNext);
+  const allowed=sessionRef.current.finishEpisode()&&sessionRef.current.preferences.autoNext;
+  if (fromQueue) {
+    if (allowed && nextQueued) onPlayQueued(nextQueued, true);
+    else setEnded(true);
+    return;
+  }
+  if(index<series.episodes.length-1){if(allowed)next();return}
+  setEnded(true);setPendingEnd(allowed);
  };
  const favorite=library.favorites.some(item=>item.id===id);
- const episodes=sortDescending?[...(series?.episodes||[])].reverse():series?.episodes||[];
- const endOverlay=ended?<div className="season-end-overlay" role="status"><span className="eyebrow">STORY CONTINUES</span><h2>{session.sleep.kind==='stopped'?'已按睡眠计划停止':relatedLoading?'正在查找下一季…':relatedError?'后续作品查询暂时失败':immediate?'本季已看完':'本季已完结'}</h2>
- {relatedLoading?<p>正在核对同名下一季，请稍候。</p>:relatedError?<><p>{relatedError}</p><button className="secondary-button" onClick={()=>setRelatedRetry(value=>value+1)}>重试查找后续作品</button></>:<><p>{immediate?'已找到同名下一季；可手动开始，自动连播开启时会继续。':'未找到可唯一确认的紧接下一季，看看其他故事。'}</p>{related?.message&&<p>{related.message}</p>}{immediate&&<button className="primary-button" onClick={()=>{session.onManualPlay();onOpen(immediate.id,true)}}>播放 {immediate.title}</button>}<div className="end-recommendations">{related?.similar.slice(0,6).map(item=><button key={item.work.id} onClick={()=>{session.onManualPlay();onOpen(item.work.id,true)}}><Cover work={item.work}/><span>{item.work.title}</span></button>)}</div></>}
- <button className="secondary-button" onClick={()=>{session.onManualPlay();setEnded(false);setPendingEnd(false);document.querySelector<HTMLVideoElement>('.player-surface video')?.dispatchEvent(new Event('replay-request'))}}>重播本集</button></div>:null;
- return <div className="detail-page"><button className="back-button" onClick={onBack}><Icon name="back" size={18}/>返回</button>
- {series&&<div className="detail-heading"><div><span className="eyebrow">NOW SHOWING</span><h1>{series.title}</h1><p>{series.categories?.join(' · ')} · {series.episodes.length}集</p></div><button className={`favorite-button ${favorite?'is-favorite':''}`} disabled={favoriteBusy} onClick={()=>onFavorite(series)}><Icon name="heart" size={18}/>{favorite?'已收藏':'收藏漫剧'}</button></div>}
+ const endOverlay=ended?<div className="season-end-overlay" role="status">
+ <h2>{session.sleep.kind==='stopped'?'已按睡眠计划停止':fromQueue?(nextQueued?'本集已播完':'播单已播完'):relatedLoading?'正在查找下一季…':relatedError?'后续作品查询暂时失败':immediate?'本季已看完':'本季已完结'}</h2>
+ {fromQueue ? skipQueued
+ : relatedLoading?<p>正在核对同名下一季，请稍候。</p>:relatedError?<><p>{relatedError}</p><button className="secondary-button" onClick={()=>setRelatedRetry(value=>value+1)}>重试查找后续作品</button></>:<><p>{immediate?'已找到同名下一季；可手动开始，自动连播开启时会继续。':'未找到可唯一确认的紧接下一季，看看其他故事。'}</p>{related?.message&&<p>{related.message}</p>}{immediate&&<button className="primary-button" onClick={()=>{session.onManualPlay();onOpen({id:immediate.id,startFirst:true})}}>播放 {immediate.title}</button>}<div className="end-recommendations">{related?.similar.slice(0,6).map(item=><button key={item.work.id} onClick={()=>{session.onManualPlay();onOpen({id:item.work.id,startFirst:true})}}><Cover work={item.work}/><span>{item.work.title}</span></button>)}</div></>}
+ <button className="secondary-button" onClick={()=>{session.onManualPlay();setEnded(false);setPendingEnd(false);playerHost.current?.querySelector('video')?.dispatchEvent(new Event('replay-request'))}}>重播本集</button></div>:null;
+ const initialTime = episode && !startFirst
+   ? positions.current.get(episode.id) ?? library.history.find(item=>item.seriesId===id&&item.episodeId===episode.id)?.time ?? 0
+   : 0;
+ return <div className="detail-page"><button className="back-button" title="返回（Alt+←）" onClick={onBack}><Icon name="back" size={18}/>返回</button>
+ {series&&<div className="detail-heading"><div><h1>{series.title}</h1><p>{[...(series.categories ?? []), `${series.episodes.length} 集`].join(' · ')}{series.fromCache && ' · 本地分集列表'}</p></div><button className={`favorite-button ${favorite?'is-favorite':''}`} disabled={favoriteBusy} onClick={()=>onFavorite(series)}><Icon name="heart" size={18}/>{favorite?'已收藏':'收藏漫剧'}</button></div>}
  <div className="watch-layout"><section className="watch-main">
- {series&&episode&&<><div className="background-cache-entry"><span>下一季会在确认后自动加入缓存</span><button className="secondary-button" onClick={()=>void call(()=>window.desktop.cacheAdd(series.id)).then(()=>notify('已加入后台缓存')).catch(error=>notify(errorMessage(error)))}>缓存当前整季</button></div><CacheProgress state={buffer} episodes={series.episodes} error={bufferError} onRetry={()=>setBufferRetry(value=>value+1)}/></>}
- <PlayerSurface episodeId={episode?.id||id}>
- {loading?<PlayerTransition><div className="player-overlay"><span className="spinner"/><strong>正在打开下一段故事…</strong></div></PlayerTransition>:error?<PlayerTransition><div className="player-overlay player-error"><ErrorState message={error} onRetry={()=>setReload(value=>value+1)}/></div></PlayerTransition>:series&&episode?<Player session={session} onManualStart={()=>{setEnded(false);setPendingEnd(false)}} endOverlay={endOverlay} buffer={buffer} bufferError={bufferError} rate={rate} onRateChange={onRateChange} key={`${series.id}:${episode.id}`} series={series} episode={episode} initialTime={startFirst?0:library.history.find(item=>item.seriesId===id&&item.episodeId===episode.id)?.time||0} onLibrary={onLibrary} onPrevious={index>0?()=>choose(series.episodes[index-1]):undefined} onNext={index<series.episodes.length-1?next:undefined} onEnded={finished} notify={notify}/>:<div className="unavailable-player"><h3>暂时无法继续上次分集</h3><p>来源返回的选集列表中没有上次观看的分集。观看记录已保留，请重试获取，或在右侧手动选集。</p><button onClick={()=>setReload(value=>value+1)}>重新获取剧集</button></div>}
- </PlayerSurface>
- <div className="now-playing"><strong>{episode?`第${episode.order}集`:'准备播放'}</strong><SleepControl session={session}/><label className="toggle-label"><input type="checkbox" checked={session.preferences.autoNext} onChange={event=>session.onPreferences({...session.preferences,autoNext:event.target.checked})}/><span className="toggle-track"/>自动连播</label></div>
+ <PlaybackWindow playerHost={playerHost} theme={theme} title={series?.title ?? '红果漫剧'} onChange={onWindowChange} notify={notify}>
+ {windowControl => <PlayerSurface episodeId={episode?.id||id}>
+   {loading || (!error && episode === undefined)
+     ? <PlayerTransition><div className="player-overlay"><span className="spinner"/><strong>正在打开下一段故事…</strong></div></PlayerTransition>
+     : error
+     ? <PlayerTransition><div className="player-overlay player-error"><ErrorState message={error} onRetry={()=>setReload(value=>value+1)}/>{skipQueued}</div></PlayerTransition>
+     : series && episode
+     ? <Player key={`${series.id}:${episode.id}`} series={series} episode={episode} session={session}
+        initialTime={initialTime} onPosition={recordPosition} rate={rate} onRateChange={onRateChange}
+        windowControl={windowControl} fromQueue={!!fromQueue} onSelectEpisode={selectManually}
+        onManualStart={()=>{setEnded(false);setPendingEnd(false)}} endOverlay={endOverlay}
+        buffer={buffer} bufferError={bufferError} onLibrary={onLibrary} notify={notify}
+        onPrevious={fromQueue ? previousQueued && (() => onPlayQueued(previousQueued, true)) : index>0 ? () => choose(series.episodes[index-1]) : undefined}
+        onNext={fromQueue ? nextQueued && (() => onPlayQueued(nextQueued, true)) : index<series.episodes.length-1 ? next : undefined}
+        onEnded={finished}/>
+     : <div className="unavailable-player">
+       <h3>{fromQueue ? '暂时无法播放所选分集' : '暂时无法继续上次分集'}</h3>
+       <p>{fromQueue ? '当前分集不在作品列表中。请重试获取，或手动选集。' : '来源返回的选集列表中没有上次观看的分集。观看记录已保留，请重试获取，或在右侧手动选集。'}</p>
+       <button onClick={()=>setReload(value=>value+1)}>重新获取剧集</button>{skipQueued}
+     </div>}
+ </PlayerSurface>}
+ </PlaybackWindow>
+ <div className="now-playing"><strong>{episode?`第${episode.order}集`:'准备播放'}</strong>
+ {series && episode && <button className="secondary-button" disabled={queue.some(item=>item.episodeId===episode.id)} onClick={() => onAddToQueue(series, episode)}>
+   {queue.some(item=>item.episodeId===episode.id) ? '已加入播单' : '加入播单'}
+ </button>}
+ <SleepControl session={session}/><label className="toggle-label"><input type="checkbox" checked={session.preferences.autoNext} onChange={event=>session.onPreferences({...session.preferences,autoNext:event.target.checked})}/><span className="toggle-track"/>自动连播</label></div>
+ {series && episode && <CacheProgress key={series.id} state={buffer} episodes={series.episodes} error={bufferError}
+   onRetry={() => setBufferRetry(value => value + 1)}
+   onCacheAll={() => void call(() => window.desktop.cacheAdd(series.id)).then(() => notify('已加入后台缓存')).catch(error => notify(errorMessage(error)))}/>}
  {series&&<section className="story-info"><Cover work={series}/><div><h2>关于这部漫剧</h2><div className="category-chips">{series.categories?.map(category=><span key={category}>{category}</span>)}</div><p>{series.description||'暂无作品简介。'}</p></div></section>}
- </section><aside className="episode-panel"><div className="episode-heading"><div><h2>选集</h2><span>{episodes.length}集 · 可用性以播放结果为准</span></div><button onClick={()=>setSortDescending(value=>!value)}>{sortDescending?'倒序 ↓':'正序 ↑'}</button></div><div className="episode-grid">{episodes.map(item=><button key={item.id} className={item.id===episode?.id?'current':''} onClick={()=>{session.onManualPlay();choose(item)}} aria-label={`播放第${item.order}集`}>{item.order}</button>)}</div></aside></div>
- <Recommendations id={id} supplied={{data:related,error:relatedError,loading:relatedLoading,retry:()=>setRelatedRetry(value=>value+1)}} onOpen={id=>onOpen(id,true)} renderCard={(work,open)=><WorkCard work={work} onOpen={open}/>}/>
+ </section><EpisodePanel key={id} episodes={series?.episodes??[]} selected={episode??undefined} buffer={buffer} onSelect={selectManually}/></div>
+ <Recommendations id={id} supplied={{data:related,error:relatedError,loading:relatedLoading,retry:()=>setRelatedRetry(value=>value+1)}} onOpen={id=>onOpen({id,startFirst:true})} renderCard={(work,open)=><WorkCard work={work} onOpen={open}/>}/>
  </div>;
 }
 
@@ -357,9 +650,32 @@ function PlayerTransition({children}:{children:ReactNode}){
  return <div className="player transition-player"><div className="video-stage" ref={stageRef}>{children}</div></div>;
 }
 
-function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, episode, initialTime, onLibrary, onPrevious, onNext, onEnded, notify, buffer, bufferError }: {session:PlaybackSession;endOverlay:ReactNode;onManualStart:()=>void; rate: number; onRateChange: (rate: number) => void; series: Series; episode: Episode; initialTime: number; onLibrary: (library: Library) => void; onPrevious?: () => void; onNext?: () => void; onEnded: () => void; notify: (message: string) => void; buffer:BufferState|null;bufferError:string }) {
+interface PlayerProps {
+  session: PlaybackSession;
+  series: Series;
+  episode: Episode;
+  initialTime: number;
+  rate: number;
+  onRateChange: (rate: number) => void;
+  windowControl: ReactNode;
+  fromQueue: boolean;
+  onSelectEpisode: (episode: Episode) => void;
+  onPosition: (episodeId: string, time: number) => void;
+  onManualStart: () => void;
+  endOverlay: ReactNode;
+  buffer: BufferState | null;
+  bufferError: string;
+  onLibrary: (library: Library) => void;
+  onPrevious?: () => void;
+  onNext?: () => void;
+  onEnded: () => void;
+  notify: (message: string) => void;
+}
+
+function Player({session, series, episode, initialTime, rate, onRateChange, windowControl, fromQueue, onSelectEpisode,
+  onPosition, onManualStart, endOverlay, buffer, bufferError, onLibrary, onPrevious, onNext, onEnded, notify}: PlayerProps) {
   const video = useRef<HTMLVideoElement>(null);
-  const {videoRef,stageRef}=useFrameHandoff(video);
+  const {videoRef,stageRef,fullscreen}=useFrameHandoff(video);
   const container = useRef<HTMLDivElement>(null);
   const [resource, setResource] = useState<Playback | null>(null);
   const resourceRef=useRef(resource);resourceRef.current=resource;
@@ -368,8 +684,9 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
   const [waiting, setWaiting] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
+  const [bufferedUntil,setBufferedUntil]=useState(0);
   const [duration, setDuration] = useState(episode.duration || 0);
-  const {volume,muted,quality}=session.preferences;
+  const {volume,muted,quality,audioOutputId}=session.preferences;
   const setVolume=(value:number)=>session.onPreferences({...session.preferences,volume:value,muted:false});
   const setMuted=(value:boolean|((value:boolean)=>boolean))=>session.onPreferences({...session.preferences,muted:typeof value==='function'?value(muted):value});
   const sessionRef=useRef(session);sessionRef.current=session;
@@ -386,6 +703,7 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
     try{await call(()=>window.desktop.videoQuality(value));if(!mounted.current)return;sessionRef.current.onPreferences({...sessionRef.current.preferences,quality:value})}catch(error){notify(errorMessage(error))}finally{if(mounted.current)setQualityBusy(false)}
   }
   const [attempt, setAttempt] = useState(0);
+  const forceRefresh=useRef(false);
   const automaticRetry = useRef(false);
   const [elapsed, setElapsed] = useState(0);
   const desiredTime = useRef(initialTime);
@@ -406,6 +724,7 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
     }
     const state = { ...progress.current };
     if (!state.ready || state.duration <= 0) return progressWrites;
+    onPosition(episode.id, state.time);
     const fingerprint = `${Math.floor(state.time)}:${Math.floor(state.duration)}`;
     if (persisted.current === fingerprint) return progressWrites;
     persisted.current = fingerprint;
@@ -417,7 +736,7 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
       } catch (error) { persisted.current = ''; if (mounted.current) callbacks.current.notify(`观看进度未保存：${errorMessage(error)}`); }
     });
     return progressWrites;
-  }, [series, episode.id, episode.order]);
+  }, [series, episode.id, episode.order, onPosition]);
   useEffect(() => {
     mounted.current = true;
     const timer = window.setInterval(() => { void save(); }, 5000);
@@ -426,9 +745,9 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
     return () => { mounted.current = false; window.clearInterval(timer); window.removeEventListener('beforeunload', beforeUnload); void save(); };
   }, [save]);
   useEffect(() => {
-    let live = true; streamComplete.current=false;pendingResume.current=null;setLoading(true); setError(''); setResource(null); setElapsed(0); setPlaying(false);
+    let live = true; streamComplete.current=false;setBufferedUntil(0);pendingResume.current=null;setLoading(true); setError(''); setResource(null); setElapsed(0); setPlaying(false);
     const timer = window.setInterval(() => setElapsed(value => value + 1), 1000);
-    void (async()=>{await call(()=>window.desktop.videoQuality(quality));if(!live)return;return call(() => window.desktop.playback(episode.id, attempt > 0,quality))})().then(value => { if (live&&value) setResource(value); }).catch(error => { if (live) setError(errorMessage(error)); }).finally(() => { if (live) setLoading(false); window.clearInterval(timer); });
+    void call(() => window.desktop.playback(episode.id, forceRefresh.current,quality)).then(value => { if (live) setResource(value); }).catch(error => { if (live) setError(errorMessage(error)); }).finally(() => { if (live) setLoading(false); window.clearInterval(timer); });
     return () => { live = false; window.clearInterval(timer); };
   }, [episode.id, attempt,quality]);
   useEffect(()=>{
@@ -458,7 +777,7 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
     progress.current = { ready: true, time: current, duration: total };
     setTime(current); setDuration(total);
   }
-  function retry() { captureProgress(); void save(); desiredTime.current = progress.current.ready ? progress.current.time : desiredTime.current; setAttempt(value => value + 1); }
+  function retry(force=true) { forceRefresh.current=force;captureProgress(); void save(); desiredTime.current = progress.current.ready ? progress.current.time : desiredTime.current; setAttempt(value => value + 1); }
   function startFromBeginning(){
     const element=video.current;if(!element)return;
     session.onManualPlay();onManualStart();desiredTime.current=0;pendingResume.current=null;playAfterSeek.current=true;
@@ -475,7 +794,7 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
     if (element.paused) { playAfterSeek.current=true;session.onManualPlay();onManualStart();try { await element.play(); } catch { notify('点击播放，继续观看。'); } } else {playAfterSeek.current=false;element.pause()}
   }
   function isBuffered(element:HTMLVideoElement,value:number){for(let index=0;index<element.buffered.length;index++)if(value>=element.buffered.start(index)&&value<=element.buffered.end(index))return true;return false}
-  function restoreBuffered(){const element=video.current,target=pendingResume.current;if(!element)return;let through=0;for(let index=0;index<element.buffered.length;index++){if(element.buffered.start(index)>through+.2)break;through=element.buffered.end(index)}if(resource&&through>=resource.duration-.2&&resource.duration>0)streamComplete.current=true;if(target===null||!isBuffered(element,target))return;pendingResume.current=null;element.currentTime=target;progress.current.time=target;progress.current.ready=true;setTime(target);setWaiting(false);if(playAfterSeek.current!==false&&sessionRef.current.canContinue()&&!endOverlay)void element.play().catch(()=>setPlaying(false))}
+  function restoreBuffered(){const element=video.current,target=pendingResume.current;if(!element)return;let through=0;for(let index=0;index<element.buffered.length;index++){if(element.buffered.start(index)>through+.2)break;through=element.buffered.end(index)}setBufferedUntil(through);if(resource&&through>=resource.duration-.2&&resource.duration>0)streamComplete.current=true;if(target===null||!isBuffered(element,target))return;pendingResume.current=null;element.currentTime=target;progress.current.time=target;progress.current.ready=true;setTime(target);setWaiting(false);if(playAfterSeek.current!==false&&sessionRef.current.canContinue()&&!endOverlay)void element.play().catch(()=>setPlaying(false))}
   function seek(value:number){
     const target=seekPosition(value,duration);if(target===undefined)return;
     const element=video.current;
@@ -489,19 +808,36 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
     if(continuePlaying&&sessionRef.current.canContinue()&&!endOverlay)void element.play().catch(()=>setPlaying(false));
   }
   function move(action?: () => void) { captureProgress(); void save();if(action)session.onManualPlay();action?.(); }
+  function jump(seconds: number) {
+    seek((pendingResume.current ?? video.current?.currentTime ?? time) + seconds);
+  }
   function toggleFullscreen() {
+    if (container.current?.ownerDocument !== document) return;
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => notify('暂时无法退出全屏。'));
     else void container.current?.closest('.player-surface')?.requestFullscreen().catch(() => notify('暂时无法进入全屏。'));
   }
   function keyboard(event: KeyboardEvent<HTMLDivElement>) {
-    if ((event.target as HTMLElement).matches('input, select, button')) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || (event.target as HTMLElement).matches('input, select, button, summary')) return;
     if (event.key === ' ' || event.key.toLowerCase() === 'k') { event.preventDefault(); void togglePlay(); }
-    if (event.key === 'ArrowLeft') { event.preventDefault(); seek(Math.max(0, time - 5)); }
-    if (event.key === 'ArrowRight') { event.preventDefault(); seek(Math.min(duration, time + 5)); }
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault();
+      const backwards = event.key === 'ArrowLeft';
+      if (!event.shiftKey) jump(backwards ? -5 : 5);
+      else if (!event.repeat) move(backwards ? onPrevious : onNext);
+    }
     if (event.key.toLowerCase() === 'f') toggleFullscreen();
     if (event.key.toLowerCase() === 'm') setMuted(value => !value);
   }
   useEffect(() => { if (video.current) { video.current.volume = volume; video.current.muted = muted; video.current.playbackRate = rate; } }, [volume, muted, rate, resource]);
+  const currentActivity=buffer?.activities?.find(item=>item.episodeId===episode.id)?.activity;
+  const cached=buffer?.cachedCurrentId===episode.id;
+  const preparation=currentActivity?.stage==='downloading'?'正在接收视频':
+    currentActivity?.stage==='processing'?'正在处理画面':currentActivity?.stage==='waiting'?'等待视频处理':'正在连接片源';
+  const speed=currentActivity?.stage==='downloading'&&buffer?.bytesPerSecond?
+    (buffer.bytesPerSecond/1048576).toFixed(1)+' MiB/s':'';
+  const previousLabel = fromQueue ? '上一条' : '上一集';
+  const nextLabel = fromQueue ? '下一条' : '下一集';
+  const availableQualities = qualityChoices(resource ? resource.availableQualities : ['720p','480p']);
   return <div className="player" ref={container} tabIndex={0} onKeyDown={keyboard} aria-label={`第${episode.order}集播放器`}>
     <div className="video-stage" ref={stageRef}>
       {resource && !error && <video ref={videoRef} src={resource.url} playsInline preload="auto" onClick={() => void togglePlay()} onDoubleClick={toggleFullscreen}
@@ -512,16 +848,71 @@ function Player({ session,endOverlay,onManualStart,rate, onRateChange, series, e
           if(!defer&&playAfterSeek.current!==false&&!endOverlay&&sessionRef.current.canContinue())void element.play().catch(() => setPlaying(false));
         }}
         onProgress={restoreBuffered} onTimeUpdate={captureProgress} onPlay={() => {if(!sessionRef.current.canContinue()){video.current?.pause();return}setPlaying(true)}} onPause={() => { setPlaying(pendingResume.current!==null&&playAfterSeek.current!==false); captureProgress(); void save(); }} onWaiting={() => setWaiting(true)} onCanPlay={() => {restoreBuffered();if(pendingResume.current===null)setWaiting(false)}} onPlaying={() => {if(pendingResume.current!==null)video.current?.pause();else setWaiting(false)}}
-        onError={() => { captureProgress(); void save(); if (!automaticRetry.current) { automaticRetry.current = true; retry(); return; } setError('这一集暂时无法播放，请重新获取资源后再试。'); setPlaying(false); }}
+        onError={() => { captureProgress(); void save(); if (!automaticRetry.current) { automaticRetry.current = true; retry(!resource.progressive); return; } setError('这一集暂时无法播放，请重新获取资源后再试。'); setPlaying(false); }}
         onEnded={() => {if(pendingResume.current!==null)return;captureProgress(); void save(); setPlaying(false); onEnded(); }} />}
-      {loading ? <div className="player-overlay"><span className="spinner" /><strong>{elapsed >= 5 ? '正在准备播放资源…' : '正在获取这一集…'}</strong><p>{elapsed >= 5 ? '正在解析并缓冲视频，准备好后开始播放。' : `第${episode.order}集即将开始`}</p></div> : error ? <div className="player-overlay player-error" role="alert"><div className="state-icon"><Icon name="film" size={30} /></div><strong>播放遇到了一点问题</strong><p>{error}</p><button className="primary-button" onClick={retry}><Icon name="refresh" size={17} />重试当前集</button></div> : waiting ? <div className="buffering"><span className="spinner" /><span>{pendingResume.current!==null?`正在准备 ${formatTime(pendingResume.current)}，就绪后自动跳转…`:'正在缓冲…'}</span>{pendingResume.current!==null&&<button className="secondary-button" onClick={startFromBeginning}>从头播放</button>}</div> : !playing && resource && !endOverlay && <button className="big-play" onClick={() => void togglePlay()} aria-label="播放"><Icon name="play" size={33} /></button>}
+      {loading ? <div className="player-overlay preparing-video" role="status">
+        <Cover work={series} className="preparing-art"/>
+        <span className="spinner" /><strong>第 {episode.order} 集 · {preparation}</strong>
+        <p>{currentActivity?.percent!==undefined?`${currentActivity.percent}%  ${speed}` :elapsed>=5?'已等待 '+elapsed+' 秒，请稍候…':series.title}</p>
+      </div> : error ? <div className="player-overlay player-error" role="alert"><div className="state-icon"><Icon name="film" size={30} /></div><strong>播放遇到了一点问题</strong><p>{error}</p><button className="primary-button" onClick={()=>retry()}><Icon name="refresh" size={17} />重试当前集</button></div> : waiting ? <div className="buffering"><span className="spinner" /><span>{pendingResume.current!==null?`正在准备 ${formatTime(pendingResume.current)}，就绪后自动跳转…`:'正在缓冲…'}</span>{pendingResume.current!==null&&<button className="secondary-button" onClick={startFromBeginning}>从头播放</button>}</div> : !playing && resource && !endOverlay && <button className="big-play" onClick={() => void togglePlay()} aria-label="播放"><Icon name="play" size={33} /></button>}
       {endOverlay}
     </div>
-    <div className="player-controls"><input className="seek-range" type="range" min="0" max={duration || 1} step="0.1" value={Math.min(time, duration || 1)} style={trackStyle(time, duration)} disabled={duration<=0 || !!error} onChange={event => seek(Number(event.target.value))} onPointerUp={() => void save()} onKeyUp={() => void save()} aria-label="播放进度" aria-valuetext={`${formatTime(time)} / ${formatTime(duration)}`} />
-      <div className="fullscreen-cache">{buffer?`整剧缓存 ${buffer.ready}/${buffer.total} 集 · ${buffer.total?Math.floor(buffer.ready/buffer.total*100):0}%`:'正在读取缓存状态…'}<span>{cacheProgressText(buffer,series.episodes,bufferError)}</span></div>
-      <div className="fullscreen-sleep"><SleepControl session={session}/></div>
+    <div className="player-controls"><input className="seek-range" type="range" min="0" max={duration || 1} step="0.1" value={Math.min(time, duration || 1)} style={{...trackStyle(time,duration),'--buffered':duration?Math.min(100,bufferedUntil/duration*100)+'%':'0%'} as CSSProperties} disabled={duration<=0 || !!error} onChange={event => seek(Number(event.target.value))} onPointerUp={() => void save()} onKeyUp={() => void save()} aria-label="播放进度" aria-valuetext={`${formatTime(time)} / ${formatTime(duration)}`} />
       {pipError&&<p className="player-inline-error" role="alert">{pipError}</p>}
-      <div className="control-row"><button className="control-button" onClick={() => void togglePlay()} disabled={!resource || !!error} aria-label={playing ? '暂停' : '播放'} title={playing ? '暂停（空格）' : '播放（空格）'}><Icon name={playing ? 'pause' : 'play'} size={19} /></button><button className="control-button" disabled={!onPrevious} onClick={() => move(onPrevious)} aria-label="上一集" title="上一集"><Icon name="previous" size={18} /></button><button className="control-button" disabled={!onNext} onClick={() => move(onNext)} aria-label="下一集" title="下一集"><Icon name="next" size={18} /></button><span className="time-label">{formatTime(time)}<i>/</i>{formatTime(duration)}</span><span className="controls-spacer" /><select className="quality-select" aria-label="画质上限" title="优先选不超过上限的最高档；没有更低档位时使用来源最低档" value={quality} disabled={qualityBusy||loading} onChange={event=>void changeQuality(event.target.value as VideoQuality)}><option value="auto">自动 · 最高画质</option>{qualityChoices(resource?.availableQualities).map(value=><option key={value} value={value}>{value}</option>)}{quality!=='auto'&&!qualityChoices(resource?.availableQualities).includes(quality)&&<option value={quality}>{quality} 上限 · 自动回退</option>}</select><span className="definition-label" title={[resource?.codec,resource?.size?`${(resource.size/1024/1024).toFixed(1)} MB`:'',resource?.progressive?'边缓存边播':''].filter(Boolean).join(' · ')}>{resource?.definition||''}</span><div className="volume-controls"><button className="control-button" onClick={() => setMuted(value => !value)} aria-label={muted || !volume ? '取消静音' : '静音'} title="静音（M）"><Icon name={muted || !volume ? 'muted' : 'volume'} size={18} /></button><input type="range" min="0" max="1" step="0.05" value={muted ? 0 : volume} style={trackStyle(muted ? 0 : volume, 1)} onChange={event => { setVolume(Number(event.target.value)); }} aria-label="音量" /></div><select className="speed-select" value={rate} onChange={event => onRateChange(Number(event.target.value))} aria-label="播放倍速" title="播放倍速">{PLAYBACK_RATES.map(value => <option key={value} value={value}>{value === 1 ? '倍速 1×' : `${value}×`}</option>)}</select><button className="control-button pip-button" onClick={()=>void togglePip()} disabled={!pipSupported||!resource||loading} aria-label={pip?'退出画中画':'画中画'} title={pipSupported?'画中画':'当前环境不支持画中画'}>▣</button><button className="control-button" onClick={toggleFullscreen} aria-label="切换全屏" title="全屏（F）"><Icon name="fullscreen" size={18} /></button></div>
+      <div className="control-row">
+        <button className="control-button" onClick={() => void togglePlay()} disabled={!resource || !!error}
+          aria-label={playing ? '暂停' : '播放'} title={playing ? '暂停（空格）' : '播放（空格）'}><Icon name={playing ? 'pause' : 'play'} size={19}/></button>
+        <button className="control-button" disabled={!onPrevious} onClick={() => move(onPrevious)}
+          aria-label={previousLabel} title={previousLabel + '（Shift+←）'}><Icon name="previous" size={18}/></button>
+        <button className="control-button" disabled={!onNext} onClick={() => move(onNext)}
+          aria-label={nextLabel} title={nextLabel + '（Shift+→）'}><Icon name="next" size={18}/></button>
+        <button className="control-button seek-step" disabled={!duration || !!error} onClick={() => jump(-5)}
+          aria-label="后退 5 秒" title="后退 5 秒（←）">−5 秒</button>
+        <button className="control-button seek-step" disabled={!duration || !!error} onClick={() => jump(5)}
+          aria-label="前进 5 秒" title="前进 5 秒（→）">+5 秒</button>
+        <span className="time-label">{formatTime(time)}<i>/</i>{formatTime(duration)}</span>
+        {fullscreen && <select className="fullscreen-episodes" aria-label="全屏选集" title="全屏选集" value={episode.id} onChange={event => {
+          const item = series.episodes.find(item => item.id === event.target.value);
+          if (item) move(() => onSelectEpisode(item));
+        }}>
+          {series.episodes.map(item => <option key={item.id} value={item.id}>第{item.order}集</option>)}
+        </select>}
+        <span className="controls-spacer"/>
+        <select className="quality-select" aria-label="画质上限" title="优先选不超过上限的最高档；没有更低档位时使用来源最低档"
+          value={quality} disabled={qualityBusy} onChange={event=>void changeQuality(event.target.value as VideoQuality)}>
+          <option value="auto">自动 · 最高画质</option>
+          {availableQualities.map(value=><option key={value} value={value}>{value}</option>)}
+          {quality!=='auto'&&!availableQualities.includes(quality)&&<option value={quality}>{quality} 上限 · 自动回退</option>}
+        </select>
+        <span className="definition-label" title={[resource?.codec,resource?.size?`${(resource.size/1024/1024).toFixed(1)} MB`:'',resource?.progressive?'边缓存边播':''].filter(Boolean).join(' · ')}>{resource?.definition||''}</span>
+        {resource&&<small className="stream-mode">{cached?'本地':resource.progressive?'边播边存':''}</small>}
+        <div className="volume-controls">
+          <button className="control-button" onClick={() => setMuted(value => !value)} aria-label={muted || !volume ? '取消静音' : '静音'} title="静音（M）"><Icon name={muted || !volume ? 'muted' : 'volume'} size={18}/></button>
+          <input type="range" min="0" max="1" step="0.05" value={muted ? 0 : volume} style={trackStyle(muted ? 0 : volume, 1)}
+            onChange={event => setVolume(Number(event.target.value))} aria-label="音量"/>
+        </div>
+        <select className="speed-select" value={rate} onChange={event => onRateChange(Number(event.target.value))} aria-label="播放倍速" title="播放倍速">
+          {PLAYBACK_RATES.map(value => <option key={value} value={value}>{value === 1 ? '倍速 1×' : `${value}×`}</option>)}
+        </select>
+        <button className="control-button pip-button" onClick={()=>void togglePip()} disabled={!pipSupported||!resource||loading}
+          aria-label={pip?'退出画中画':'画中画'} title={pipSupported?'画中画':'当前环境不支持画中画'}>▣</button>
+        <button className="control-button fullscreen-toggle" onClick={toggleFullscreen} aria-label="切换全屏" title="全屏（F）"><Icon name="fullscreen" size={18}/></button>
+        <details className="playback-options" onKeyDown={closeMenuOnEscape} onBlur={closeMenuOnBlur}>
+          <summary>播放设置</summary>
+          <div className="playback-options-panel">
+            <AudioOutputControl video={video} source={resource?.url} value={audioOutputId} notify={notify}
+              onChange={id => sessionRef.current.onPreferences({...sessionRef.current.preferences, audioOutputId: id})}/>
+            {fullscreen ? <>
+              <SleepControl session={session}/>
+              <div className="fullscreen-cache">
+                <strong>{buffer ? `整剧缓存 ${buffer.ready}/${buffer.total} 集 · ${buffer.total ? Math.floor(buffer.ready / buffer.total * 100) : 0}%` : '整剧缓存'}</strong>
+                <span>{cacheProgressText(buffer, series.episodes, bufferError)}</span>
+              </div>
+            </> : windowControl}
+            <p>空格或 K 播放和暂停。← / → 跳播 5 秒，Shift 加方向键切换分集。F 全屏，M 静音。</p>
+          </div>
+        </details>
+      </div>
     </div>
   </div>;
 }

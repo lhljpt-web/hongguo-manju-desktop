@@ -1,4 +1,4 @@
-const STAGES=new Set(['resolve','download','waiting','processing','save','playback','ipc']);
+const STAGES=new Set(['resolve','download','waiting','processing','save','playback','ipc','startup','catalog_cache','series_cache','media_cache']);
 export class Diagnostics{
  private events:{at:string;stage:string;code:string;ms?:number}[]=[];
  record(value:unknown){

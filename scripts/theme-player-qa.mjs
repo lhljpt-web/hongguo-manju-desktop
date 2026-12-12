@@ -56,6 +56,7 @@ try{
  await page.waitForTimeout(250);
  await shot('player-paper');
  for(const theme of ['cinema','neon','arcade']){
+  await page.locator('.app-tools summary').click();
   await page.getByRole('button',{name:/外观设置，当前/}).click();
   await page.locator('.appearance-option').filter({hasText:themeName(theme)}).click();
   await page.waitForTimeout(320);
@@ -67,6 +68,7 @@ try{
   report[theme]=surface;
   assert.equal(surface.sleep,true);
  }
+ await page.locator('.app-tools summary').click();
  await page.getByRole('button',{name:/外观设置，当前/}).click();
  await page.getByRole('button',{name:/恢复默认/}).click();
  await page.waitForTimeout(260);

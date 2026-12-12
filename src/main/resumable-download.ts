@@ -18,6 +18,8 @@ const incomplete=()=>new AppError('INCOMPLETE_RESOURCE','视频资源大小或�
 const network=()=>new AppError('NETWORK','视频连接中断或读取超时，请检查网络后重试');
 const check=(signal:AbortSignal)=>{if(signal.aborted)throw cancelled()};
 const strongEtag=(value:unknown):value is string=>typeof value==='string'&&/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+const CHECKPOINT_BYTES = 1024 * 1024;
+const CHECKPOINT_INTERVAL_MS = 500;
 
 // Only these fields cross the persistence boundary. In particular URLs and keys never do.
 async function persist(file:string, metadata:PartialMetadata){
@@ -57,6 +59,14 @@ export async function downloadMedia(options:DownloadMediaOptions):Promise<void>{
   throw new AppError('INVALID_INPUT','视频下载参数无效');
  let handle:FileHandle|undefined;
  let metadata:PartialMetadata={version:1,size,fingerprint,bytes:0};
+ let committedBytes=0,checkpointAt=performance.now();
+ const checkpoint=async()=>{
+  if(!handle||metadata.bytes===committedBytes)return;
+  await handle.sync();
+  await persist(metadataPath,metadata);
+  committedBytes=metadata.bytes;
+  checkpointAt=performance.now();
+ };
  let delivered=false;
  const progress=()=>{
   try{onProgress?.(metadata.bytes,size)}catch{check(signal);throw new AppError('MEDIA_STREAM','视频进度处理失败，请重试')}
@@ -83,10 +93,12 @@ export async function downloadMedia(options:DownloadMediaOptions):Promise<void>{
   // bytes === size alone does not prove EOF: cancellation/overflow may follow the
   // final data chunk. The checkpoint schema intentionally has no completion flag.
   // Completed inputs belong to the caller; reopening one starts a fresh transfer.
-  await handle.truncate(metadata.bytes);
+  committedBytes=metadata.bytes;
+  await handle.truncate(committedBytes);
   await persist(metadataPath,metadata);
   const reset=async()=>{
    await handle!.truncate(0);
+   committedBytes=0;
    metadata={version:1,size,fingerprint,bytes:0};await persist(metadataPath,metadata);
    if(delivered)throw new AppError('DOWNLOAD_RESTART_REQUIRED','视频资源已变化，请关闭流式处理后重新准备');
   };
@@ -138,6 +150,7 @@ export async function downloadMedia(options:DownloadMediaOptions):Promise<void>{
      ...(strongEtag(etag)?{etag}:start&&metadata.etag?{etag:metadata.etag}:{}),
      ...(response.headers.get('last-modified')?{lastModified:response.headers.get('last-modified')!}:{})};
     await persist(metadataPath,metadata);
+    checkpointAt=performance.now();
     reader=response.body.getReader();
     while(true){
      check(signal);
@@ -151,18 +164,19 @@ export async function downloadMedia(options:DownloadMediaOptions):Promise<void>{
      if(throttle){try{await throttle(value.length,signal)}catch{check(signal);throw new AppError('MEDIA_STREAM','视频下载调度失败，请重试')}}
      check(signal);
      await writeAll(handle,value,offset,signal);
-     await handle.sync();
-     const checkpoint={...metadata,bytes:offset+value.length};
-     await persist(metadataPath,checkpoint);metadata=checkpoint;
+     metadata.bytes=offset+value.length;
      await emit(value,offset);progress();
+     if(metadata.bytes-committedBytes>=CHECKPOINT_BYTES||performance.now()-checkpointAt>=CHECKPOINT_INTERVAL_MS)await checkpoint();
     }
     if(metadata.bytes!==size)throw incomplete();
+    await checkpoint();
     check(signal);completed=true;return;
    }catch(error){
     check(signal);
     // Protocol/caller/disk failures are terminal. Only transport failures retry.
     if(error instanceof AppError&&error.code!=='NETWORK')throw error;
     if(error instanceof AppError&&error.code==='NETWORK'){
+     await checkpoint();
      if(attempt===2)throw network();
     }else throw new AppError('MEDIA_CACHE','无法写入视频缓存，请检查磁盘后重试');
    }finally{
@@ -173,14 +187,18 @@ export async function downloadMedia(options:DownloadMediaOptions):Promise<void>{
    await backoff(200*2**attempt,signal);
   }
  }catch(error){
-  if(signal.aborted)throw cancelled();
+  if(signal.aborted){
+   // A graceful stop saves all fully written bytes. A crash can only use the last durable prefix.
+   await checkpoint().catch(()=>{});
+   throw cancelled();
+  }
   if(error instanceof AppError)throw error;
   throw new AppError('MEDIA_CACHE','无法读写视频缓存，请检查磁盘后重试');
  }finally{
   // A failed/partial write never extends the committed prefix recorded in metadata.
   if(handle){
    let failed=false;
-   try{await handle.truncate(metadata.bytes)}catch{failed=true}
+   try{await handle.truncate(committedBytes)}catch{failed=true}
    try{await handle.close()}catch{failed=true}
    if(failed)throw new AppError('MEDIA_CACHE','无法保存视频缓存，请检查磁盘后重试');
   }

@@ -108,7 +108,7 @@ try{
  await page.getByRole('button',{name:'切换全屏',exact:true}).click();await page.waitForFunction(()=>!!document.fullscreenElement);await page.evaluate(()=>{window.qaFullscreen=document.fullscreenElement});
  await finish();const nextSeason=await ready(1,1);await assertPrefs();assert.equal(await page.evaluate(()=>document.fullscreenElement===window.qaFullscreen),true);
  assert.ok(nextSeason.time<1,'next season starts at first episode, not historical B2');
- await until(s=>s.tasks.some(task=>task.series.id===ids[1]&&task.registered),'next season registered');
+ await until(s=>s.tasks.some(task=>task.series.id===ids[1]&&!task.registered),'next season is playback-only');
  assert.equal(snapshot.tasks.filter(task=>task.series.id===ids[1]).length,1);
  record('automatic season transition starts B1 despite B2 history; same fullscreen element, volume, mute, 2x and autoNext persist',nextSeason);
  await reveal();const pipSupported=await page.evaluate(()=>document.pictureInPictureEnabled);
@@ -137,11 +137,11 @@ try{
  await page.getByRole('button',{name:'重播本集',exact:true}).click();await ready(0,2);await assertPrefs();assert.equal(await page.getByRole('combobox',{name:'睡眠定时',exact:true}).inputValue(),'off');await setAutoNext(false);
  record('explicit replay resumes after terminal sleep and clears session stop; autoNext disabled for persisted preference check');
  const diagnosticFile=path.join(output,'diagnostics.json');
- await app.evaluate(({dialog})=>{dialog.showSaveDialog=async()=>({canceled:true})});await page.getByRole('button',{name:'导出诊断',exact:true}).click();
+ await app.evaluate(({dialog})=>{dialog.showSaveDialog=async()=>({canceled:true})});await page.locator('.app-tools summary').click();await page.getByRole('button',{name:'导出诊断',exact:true}).click();
  await app.evaluate(({dialog},file)=>{dialog.showSaveDialog=async()=>({canceled:false,filePath:file})},diagnosticFile);
  // Create an actual IPC diagnostic error containing no user-controlled text.
  const invalid=await page.evaluate(()=>window.desktop.videoQuality('invalid-quality'));assert.equal(invalid.ok,false);
- await page.getByRole('button',{name:'导出诊断',exact:true}).click();await page.getByRole('status').filter({hasText:'诊断信息已导出'}).waitFor();
+ await page.locator('.app-tools summary').click();await page.getByRole('button',{name:'导出诊断',exact:true}).click();await page.getByRole('status').filter({hasText:'诊断信息已导出'}).waitFor();
  const diagnosticText=await readFile(diagnosticFile,'utf8'),diagnostic=JSON.parse(diagnosticText);
  assert.deepEqual(Object.keys(diagnostic).sort(),['arch','events','platform','schema','version']);assert.equal(diagnostic.schema,1);assert.ok(diagnostic.events.length>0);
  for(const event of diagnostic.events){assert.ok(Object.keys(event).every(key=>['at','stage','code','ms'].includes(key)));assert.match(event.code,/^[A-Z0-9_]{1,50}$/);assert.ok(Number.isFinite(Date.parse(event.at)))}

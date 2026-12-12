@@ -3,18 +3,20 @@ import type {ReactNode} from 'react';
 
 type FrameHandoff={attach:(stage:HTMLDivElement)=>void;watch:(video:HTMLVideoElement)=>()=>void};
 const HandoffContext=createContext<FrameHandoff|null>(null);
+const FullscreenContext=createContext(false);
 
 // Keep the decoded picture outside the lifetime of an episode-keyed Player.
 // A new URL / canplay event is not proof that the compositor has a new frame.
 export function useFrameHandoff(video:{current:HTMLVideoElement|null}){
  const handoff=useContext(HandoffContext);
+ const fullscreen=useContext(FullscreenContext);
  const detach=useRef<(()=>void)|undefined>(undefined);
  const videoRef=useCallback((element:HTMLVideoElement|null)=>{
   detach.current?.();detach.current=undefined;video.current=element;
   if(element&&handoff)detach.current=handoff.watch(element);
  },[handoff,video]);
  const stageRef=useCallback((element:HTMLDivElement|null)=>{if(element)handoff?.attach(element)},[handoff]);
- return {videoRef,stageRef};
+ return {videoRef,stageRef,fullscreen};
 }
 
 // The fullscreen target must survive episode-keyed Player replacements.
@@ -67,7 +69,7 @@ export function PlayerSurface({episodeId,children}:{episodeId:string;children:Re
   const timer=window.setTimeout(()=>setHidden(true),2500);
   return ()=>window.clearTimeout(timer);
  },[fullscreen,playing,activity,overControls,keyboardControls,dragging]);
- const inControls=(target:EventTarget|null)=>target instanceof Element&&!!target.closest('.player-controls');
+ const inControls=(target:EventTarget|null)=>!!(target as Element|null)?.closest?.('.player-controls');
  return <div ref={surface} className={`player-surface${fullscreen&&hidden?' controls-hidden':''}`}
   onPointerMove={event=>{reveal();setOverControls(inControls(event.target));}}
   onPointerLeave={()=>setOverControls(false)}
@@ -75,6 +77,8 @@ export function PlayerSurface({episodeId,children}:{episodeId:string;children:Re
   onKeyDownCapture={event=>{reveal();if(event.key==='Tab'||inControls(event.target))setKeyboardControls(true);}}
   onBlurCapture={event=>{if(!inControls(event.relatedTarget))setKeyboardControls(false);}}
   onPlayCapture={()=>setPlaying(true)} onPauseCapture={()=>setPlaying(false)} onEndedCapture={()=>setPlaying(false)}>
-  <HandoffContext.Provider value={handoff}>{children}</HandoffContext.Provider>
+  <HandoffContext.Provider value={handoff}>
+   <FullscreenContext.Provider value={fullscreen}>{children}</FullscreenContext.Provider>
+  </HandoffContext.Provider>
  </div>;
 }

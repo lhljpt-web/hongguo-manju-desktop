@@ -7,9 +7,22 @@ let app,page;const report={passed:false,events:[]};
 try{
  app=await electron.launch({executablePath:process.env.QA_EXECUTABLE||path.resolve('release/win-unpacked/红果漫剧桌面版.exe'),args:[],env:{...process.env,HONGGUO_TEST_DATA:path.join(output,'profile')}});page=await app.firstWindow();
  await page.waitForSelector('.work-card',{timeout:60000});
- await page.getByRole('textbox',{name:'搜索漫剧名称'}).fill('末世');await page.getByRole('button',{name:'搜索',exact:true}).click();await page.waitForSelector('.work-grid .work-card',{timeout:60000});
+ const query=process.env.QA_SEARCH_TERM||'末世';
+ await page.getByRole('textbox',{name:'搜索漫剧名称'}).fill(query);
+ await page.getByRole('button',{name:'搜索',exact:true}).click();
+ await page.getByRole('heading',{name:`“${query}”的搜索结果`,exact:true}).waitFor();
+ await page.waitForSelector('.catalog-page:not(.discover-page) :is(.work-card,.error-state,.empty-state)',{timeout:60000});
+ await page.screenshot({path:path.join(output,'first-page.png')});
+ if(await page.locator('.error-state,.empty-state').count())throw Error(await page.locator('.error-state,.empty-state').first().innerText());
  const titles=await page.locator('.work-grid .work-card h3').allTextContents();assert.ok(titles.length>0);
- await page.getByRole('button',{name:'发现更多',exact:true}).click();await page.waitForFunction(n=>document.querySelectorAll('.work-grid .work-card').length>n,titles.length,{timeout:60000});
+ report.events.push({step:'search-first-page',query,count:titles.length});
+ await page.getByRole('button',{name:'发现更多',exact:true}).click();
+ await page.waitForFunction(n=>document.querySelectorAll('.work-grid .work-card').length>n||document.querySelector('.load-more [role=alert]'),titles.length,{timeout:60000});
+ const error=page.locator('.load-more [role=alert]');
+ if(await error.count()){
+  assert.deepEqual(await page.locator('.work-grid .work-card h3').allTextContents(),titles);
+  throw Error(await error.innerText());
+ }
  const more=await page.locator('.work-grid .work-card h3').allTextContents();assert.deepEqual(more.slice(0,titles.length),titles);report.events.push({step:'real-search-ui-pagination',before:titles.length,after:more.length,titles});
  await page.locator('.work-grid .work-card').first().click();
  if(!process.env.QA_SEARCH_ONLY)await page.waitForFunction(()=>{const v=document.querySelector('video');return v&&!v.paused&&v.currentTime>.3&&v.webkitDecodedFrameCount>0&&v.webkitAudioDecodedByteCount>0},{},{timeout:120000});

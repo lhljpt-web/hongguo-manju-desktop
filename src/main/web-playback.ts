@@ -56,11 +56,11 @@ async function bounded(response:Response,limit:number):Promise<Buffer>{
  try{for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>limit)throw invalid();parts.push(Buffer.from(value))}return Buffer.concat(parts)}
  finally{await reader.cancel().catch(()=>{})}
 }
-export async function webPlayback(episodeId:string,fetcher:typeof fetch=fetch):Promise<Resource>{
+export async function webPlayback(episodeId:string,fetcher:typeof fetch=fetch,signal?:AbortSignal):Promise<Resource>{
  if(!/^[1-9]\d{7,23}$/.test(episodeId))throw invalid();
  try{
   const response=await fetcher('https://hongguoduanju.com/api/video/protected/fallback-play-info',{
-   method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),
+   method:'POST',redirect:'error',signal:AbortSignal.any([...(signal?[signal]:[]),AbortSignal.timeout(20000)]),
    headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({item_id:episodeId})});
   if(!response.ok){
    await response.body?.cancel().catch(()=>{});
@@ -71,7 +71,7 @@ export async function webPlayback(episodeId:string,fetcher:typeof fetch=fetch):P
   if(info?.base_resp?.StatusCode!==0||typeof info.main_url!=='string'||!Number.isFinite(Number(info.url_expire))||Number(info.url_expire)<=Date.now()/1000+10)throw invalid();
   const url=new URL(info.main_url);
   if(url.protocol!=='https:'||url.username||url.password||url.port||!/^v\d+-(hgweb|reading)\.qznovelvod\.com$/.test(url.hostname))throw invalid();
-  const media=await fetcher(url.href,{redirect:'error',signal:AbortSignal.timeout(25000),headers:{Range:'bytes=0-1048575'}});
+  const media=await fetcher(url.href,{redirect:'error',signal:AbortSignal.any([...(signal?[signal]:[]),AbortSignal.timeout(25000)]),headers:{Range:'bytes=0-1048575'}});
   try{
   let size:number,expected:number;
   if(media.status===206){
@@ -82,7 +82,7 @@ export async function webPlayback(episodeId:string,fetcher:typeof fetch=fetch):P
   if(!Number.isSafeInteger(size)||size<=0||size>FILE_LIMIT)throw invalid();
   const prefix=await bounded(media,LIMIT);if(prefix.length!==expected)throw invalid();
   const metadata=inspectMp4(prefix);
-  return {episodeId,...metadata,size,url:url.href,encrypted:false,availableQualities:[metadata.definition]};
+  return {episodeId,...metadata,size,url:url.href,encrypted:false,availableQualities:[metadata.definition],source:'web-compatibility'};
   }finally{await media.body?.cancel().catch(()=>{})}
  }catch(error){if(error instanceof AppError)throw error;throw invalid()}
 }

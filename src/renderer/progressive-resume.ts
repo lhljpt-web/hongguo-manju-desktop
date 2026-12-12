@@ -14,7 +14,7 @@ export async function completedResumeResource(options:{episodeId:string;getState
  // A progressive job is already active when its Playback is returned. Once it
  // disappears without failures, a ready entry can be queried without forcing a
  // new transfer. The returned identity is still checked before replacing it.
- if(!options.isCurrent()||state.ready<1||state.failed||!state.activities||state.activities.some(item=>item.episodeId===options.episodeId))return;
+ if(!options.isCurrent()||state.ready<1||(state.failed&&state.cachedCurrentId!==options.episodeId)||!state.activities||state.activities.some(item=>item.episodeId===options.episodeId))return;
  const playback=await options.getPlayback();
  if(options.isCurrent()&&!playback.progressive&&playback.episodeId===options.episodeId){
   // Recovery may finish under a new cache key; the live request and episode checks own identity.

@@ -34,6 +34,53 @@ test('series preserves exact string identifiers, verifies shape and sorts episod
   assert.doesNotMatch(JSON.stringify(series), /spade|kid|main_url|key_seed/);
 });
 
+test('concurrent detail consumers share a request and a failed request can be retried', async () => {
+  let requests = 0;
+  const provider = make(transport(async () => {
+    const attempt = ++requests;
+    await new Promise(resolve => setImmediate(resolve));
+    return attempt === 1 ? {code: 6000} : detail();
+  }));
+  const first = await Promise.allSettled([provider.getSeries(SID), provider.getSeries(SID)]);
+  assert.deepEqual(first.map(result => result.status), ['rejected', 'rejected']);
+  assert.equal(requests, 1);
+  assert.equal((await provider.getSeries(SID)).title, '测试漫剧');
+  assert.equal(requests, 2);
+});
+
+test('episode metadata is reused within its TTL and an explicit retry reads fresh data', async t => {
+  let now = 10000, requests = 0;
+  t.mock.method(Date, 'now', () => now);
+  const provider = make(transport(() => {
+    const response = detail();
+    response.data[SID].video_data.series_title += String(++requests);
+    return response;
+  }));
+  assert.equal((await provider.getSeries(SID)).title, '测试漫剧1');
+  assert.equal((await provider.getSeries(SID)).title, '测试漫剧1');
+  assert.equal((await provider.getSeries(SID, true)).title, '测试漫剧2');
+  now += 5 * 60_000;
+  assert.equal((await provider.getSeries(SID)).title, '测试漫剧3');
+});
+
+test('returning to a board reuses its page without mixing other boards or offsets', async () => {
+  const requests: string[] = [];
+  const provider = make(transport((_path, _body, extra) => {
+    requests.push(extra.sub_selected_items + ':' + extra.offset);
+    return {code:0, data:{cell_view:{
+      cell_selector:[{id:extra.sub_selected_items,is_selected:true,show_name:extra.sub_selected_items === 'comic_series_hot_rank' ? '推荐榜' : '热播榜'}],
+      cell_data:[],
+    }}};
+  }));
+  assert.equal((await provider.catalog('recommend')).label, '推荐榜');
+  assert.equal((await provider.catalog('hot')).label, '热播榜');
+  await provider.catalog('recommend', 15);
+  await provider.catalog('recommend');
+  assert.deepEqual(requests, ['comic_series_hot_rank:0', 'comic_series_hot_play:0', 'comic_series_hot_rank:15']);
+  await provider.catalog('recommend', 0, true);
+  assert.equal(requests.length, 4);
+});
+
 test('unsafe numeric identifiers and business failures produce explicit codes', async () => {
   const provider = make(transport(() => ({ code: 6000, message: 'failed', data: {} })));
   await assert.rejects(provider.getSeries(Number(SID)), errorCode('INVALID_SERIES_ID'));
