@@ -8,6 +8,7 @@ export const PLAYBACK_WINDOW_NAME='manju-playback';
 export type CachePriority='high'|'normal'|'low';
 export interface CacheLimits {maxGiB:number;bandwidthMiB:number}
 export type Board = 'recommend' | 'hot' | 'new';
+export type SearchSource = 'directory' | 'web';
 export interface Catalog { items: Work[]; hasMore: boolean; nextOffset: number; label: string; source: string }
 export interface Progress { seriesId: string; episodeId: string; order: number; time: number; duration: number; updatedAt: number; work: Work }
 export interface Library { favorites: Work[]; history: Progress[] }
@@ -38,7 +39,7 @@ export interface UpdateState {
 }
 export interface DesktopApi {
  catalog(board: Board, offset?: number, refresh?: boolean): Promise<Result<Catalog>>;
- search(query: string, offset?: number): Promise<Result<Catalog>>;
+ search(query: string, offset?: number, source?: SearchSource, refresh?:boolean): Promise<Result<Catalog>>;
  importShare(text: string): Promise<Result<Series>>;
  series(id: string, refresh?: boolean): Promise<Result<Series>>;
  recommendations(id:string,refresh?:boolean):Promise<Result<Recommendations>>;

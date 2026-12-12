@@ -6,7 +6,7 @@ Windows 上的第三方漫剧客户端。找剧、播放、缓存，接着上次
 
 支持 Windows 10 / 11 x64。安装包自带运行组件，无需手机、模拟器或额外配置开发环境。
 
-0.1.11 优先准备正在看的分集，支持边缓存边播。新版首页增加「随心选剧」，播放器增加跨作品播单、独立窗口和音频输出选择。[查看新版功能与使用方式](docs/releases/v0.1.11.md)
+0.1.11 默认从剧集目录搜索，支持切换到官网搜索。播放器优先准备正在看的分集，支持边缓存边播。新版首页增加「随心选剧」，播放器增加跨作品播单、独立窗口和音频输出选择。[查看新版功能与使用方式](docs/releases/v0.1.11.md)
 
 > 本项目独立维护，与红果官方及其运营方无隶属或合作关系。作品、品牌和媒体资源归相应权利方所有。
 
@@ -68,6 +68,8 @@ npm run build
 执行 `npm run runtime:sdk` 准备固定版本的 Windows 取源组件；打包命令会自动执行此步骤。准备好运行组件后可执行 npm start 或 npm run package:win。自动更新与发布校验见 [维护说明](docs/auto-update.md)。历史故障调查与验证记录保存在 docs 目录，不代表当前版本的全部可用范围。
 
 ## 参考与致谢
+
+- [beilunyang/openhongguo](https://github.com/beilunyang/openhongguo) 提供剧集目录搜索组件。搜索来源和分页体验参考了 [dddmiku/hongguo-desktop](https://github.com/dddmiku/hongguo-desktop)。
 
 - [woshishiq1/drpys](https://github.com/woshishiq1/drpys)：0.1.3 播放签名算法块的上游来源（GPL-3.0），经 hongguoTV 的公开副本适配；[改动与许可记录](src/main/vendor/NOTICE.md)。
 - [tsukiyo-zero/hongguoTV](https://github.com/tsukiyo-zero/hongguoTV)：0.1.2 的 `video_tab` 接口迁移线索，以及 0.1.3 播放签名和匿名登记字段的适配依据。

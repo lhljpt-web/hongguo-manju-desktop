@@ -285,3 +285,38 @@ test('browser search data uses the same validated pagination and exact work IDs 
  assert.equal((await provider.search('测试漫剧',10)).hasMore,false);
  assert.equal(pages,2);assert.equal(raw,0);
 });
+
+test('directory and recommendation searches leave the interactive web search alone and reuse the same cursor result',async()=>{
+ const calls:any[]=[];
+ const provider=new providerModule.ContentProvider(transport(()=>null),{
+  directory:async(q:string,offset:number)=>{
+   calls.push([q,offset]);
+   return {items:[{id:SID,title:'末世求生'}],hasMore:true,nextOffset:offset+37,source:'剧集目录',label:q};
+  },
+  searchPage:async(url:URL)=>{
+   const pageNum=Number(url.searchParams.get('page')||1);
+   calls.push(['web',pageNum]);
+   return JSON.stringify({searchList:[],pageNum,totalPages:2,hasMore:pageNum===1});
+  }
+ });
+ await provider.search('修仙',0,'web');
+ const [first]=await Promise.all([provider.search(' 末世 '),provider.search('末世')]);
+ assert.equal(first.nextOffset,37);
+ await provider.search('末世',first.nextOffset);
+ await provider.search('末世');
+ await provider.search('修仙',10,'web');
+ assert.deepEqual(calls,[['web',1],['末世',0],['末世',37],['web',2]]);
+ await provider.search('末世',0,'directory',true);
+ assert.equal(calls.length,5);
+ await assert.rejects(provider.search('末世',0,'unknown'),errorCode('INVALID_SEARCH_SOURCE'));
+});
+
+test('directory failure does not silently replace a page with web results or cache the error',async()=>{
+ let tries=0,web=0;
+ const provider=new providerModule.ContentProvider(transport(()=>null),{
+  directory:async()=>{tries++;throw Error('offline')},
+  searchPage:async()=>{web++;throw Error('web')}
+ });
+ for(let i=0;i<2;i++)await assert.rejects(provider.search('修仙',40),/offline/);
+ assert.equal(tries,2);assert.equal(web,0);
+});

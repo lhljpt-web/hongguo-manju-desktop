@@ -3,7 +3,7 @@ import {webPlayback} from './web-playback';
 import {matchesEncodedDuration} from './progressive';
 import { randomUUID } from 'node:crypto';
 import type {Diagnostics} from './diagnostics';
-import type { ApiTransport, Board, Catalog, Episode, Resource, Series, Work,VideoQuality } from '../shared/types.ts';
+import type { ApiTransport, Board, Catalog, Episode, Resource, Series, Work,VideoQuality,SearchSource } from '../shared/types.ts';
 
 type RecordData = Record<string, any>;
 const ID = /^[1-9]\d{7,23}$/;
@@ -127,11 +127,14 @@ export class ContentProvider {
   private readonly searchPage?: (url:URL)=>Promise<string>;
   private readonly catalogCache: MetadataCache<Catalog>;
   private readonly seriesCache: MetadataCache<Series>;
+  private readonly directory?: (query:string,offset:number)=>Promise<Catalog>;
+  private readonly directoryCache=new MetadataCache<Catalog>(120_000,24,()=>{});
 
-  constructor(transport: ApiTransport, options: { fetch?: typeof fetch;searchPage?:(url:URL)=>Promise<string>; diagnostics?: Diagnostics } = {}) {
+  constructor(transport: ApiTransport, options: { fetch?: typeof fetch;searchPage?:(url:URL)=>Promise<string>; directory?:(query:string,offset:number)=>Promise<Catalog>; diagnostics?: Diagnostics } = {}) {
     this.transport = transport;
     this.fetcher = options.fetch ?? globalThis.fetch;
     this.searchPage = options.searchPage;
+    this.directory = options.directory;
     this.catalogCache = new MetadataCache(120_000, 24, code => options.diagnostics?.record({stage:'catalog_cache', code}));
     this.seriesCache = new MetadataCache(300_000, 64, code => options.diagnostics?.record({stage:'series_cache', code}));
   }
@@ -240,18 +243,25 @@ export class ContentProvider {
     fail('TOO_MANY_REDIRECTS', '分享链接跳转次数过多。');
   }
 
-  async search(query: string, offset = 0): Promise<Catalog> {
+  async search(query: string, offset = 0, source:SearchSource='directory',refresh=false): Promise<Catalog> {
     if (typeof query !== 'string' || !query.trim() || Array.from(query.trim()).length > 30) fail('INVALID_QUERY', '请输入不超过 30 字的搜索关键词。');
     offsetValue(offset);
-    if(offset%10!==0||offset>2147483647)fail('INVALID_OFFSET','搜索分页位置无效。');
+    if(source!=='directory'&&source!=='web')fail('INVALID_SEARCH_SOURCE','搜索来源无效。');
+    if(offset>2147483647)fail('INVALID_OFFSET','搜索分页位置无效。');
+    const directory=this.directory;
+    if(source==='directory'&&directory){
+      const term=query.trim();
+      return this.directoryCache.get(`${offset}:${term}`,refresh===true,()=>directory(term,offset));
+    }
+    if(offset%10!==0)fail('INVALID_OFFSET','搜索分页位置无效。');
     const label = `搜索：${query.trim()}`;
     // Official site now loads results as JSON, with ten source entries per page.
     // Advance by server page, not filtered work count (results can include actors).
     const pageNum=offset/10+1,url=new URL('/api/search/result',WEB_ORIGIN);
     url.searchParams.set('query',query.trim());if(pageNum>1)url.searchParams.set('page',String(pageNum));
     let model:RecordData;
-    const source=await (this.searchPage?this.searchPage(url):this.page(url,false,'application/json'));
-    try{model=safeJson(source)}catch{fail('INVALID_SEARCH_DATA','搜索来源返回的数据格式无效。')}
+    const payload=await (this.searchPage?this.searchPage(url):this.page(url,false,'application/json'));
+    try{model=safeJson(payload)}catch{fail('INVALID_SEARCH_DATA','搜索来源返回的数据格式无效。')}
     if(!record(model)||!Array.isArray(model.searchList)||model.code!=null||model.isSuccess===false)fail('INVALID_SEARCH_DATA','搜索来源没有返回有效作品列表。');
     if(model.pageNum!==pageNum||!Number.isSafeInteger(model.totalPages)||model.totalPages<0||typeof model.hasMore!=='boolean'||
        model.hasMore!==(pageNum<model.totalPages)||(model.totalPages===0&&(pageNum!==1||model.searchList.length!==0))||

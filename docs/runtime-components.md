@@ -40,3 +40,9 @@
 主进程以 `--videos <目标分集编号> --cache <本机数据目录/sdk-playback>` 调用组件，只接受以该编号为键的模型，并交给既有画质、加密格式、完整时长与解码校验。输出和错误正文不进入日志。首次使用由 helper 从官方应用获取并校验所需输入；本机匿名设备及 SDK 状态仅写入此独立目录，不复制或替换旧播放标识，也不接入手机账号。退出和安装更新前停止本应用拥有的 helper 进程树。
 
 脚本同时准备固定的上游 Windows 对应源码及 Unicorn、PyInstaller、Requests、PyCryptodome 和传递依赖的准确源码分发包，位于 `work/sdk-playback/v8.2/sources`。每次正式发行须将该目录归档为 `Hongguo-Manju-<版本>-sdk-sources.zip`，与安装包一同上传并纳入 SHA256SUMS。原始许可从这些源码包提取至发行组件的 notices；重建入口及来源见 `build/sdk-playback/README.txt`。这些源码不含官方 SDK 运行材料、设备状态、签名或剧集媒体。
+
+## 0.1.11 剧集目录
+
+主进程按需加载 [openhongguo 的 Node.js 组件](https://github.com/beilunyang/openhongguo/tree/main/bindings/node)，npm 锁定 0.4.1。仅调用剧集搜索，沿用项目原有的播放与详情流程。首次查询会在本机应用数据目录创建独立的 `directory-search.json` 匿名配置。关闭自动身份重置，单次请求失败不会自动切换身份或搜索来源。请勿上传该文件或把它附在反馈中。
+
+安装包内 `node_modules/openhongguo` 包含 WebAssembly、加载脚本及原始 LICENSE 和 GO_LICENSE。封面取自同一次搜索结果，HEIC 图片由随附的 FFmpeg 转换。官网搜索保留为手动选择的独立入口。

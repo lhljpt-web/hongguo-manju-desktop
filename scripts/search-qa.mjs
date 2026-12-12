@@ -11,9 +11,11 @@ try{
  await page.getByRole('textbox',{name:'搜索漫剧名称'}).fill(query);
  await page.getByRole('button',{name:'搜索',exact:true}).click();
  await page.getByRole('heading',{name:`“${query}”的搜索结果`,exact:true}).waitFor();
+ await page.getByRole('button',{name:'剧集目录',exact:true,pressed:true}).waitFor({timeout:6000});
  await page.waitForSelector('.catalog-page:not(.discover-page) :is(.work-card,.error-state,.empty-state)',{timeout:60000});
- await page.screenshot({path:path.join(output,'first-page.png')});
  if(await page.locator('.error-state,.empty-state').count())throw Error(await page.locator('.error-state,.empty-state').first().innerText());
+ await page.waitForFunction(()=>[...document.querySelectorAll('.work-grid .work-card img')].some(img=>img.naturalWidth>0),null,{timeout:12000});
+ await page.screenshot({path:path.join(output,'first-page.png')});
  const titles=await page.locator('.work-grid .work-card h3').allTextContents();assert.ok(titles.length>0);
  report.events.push({step:'search-first-page',query,count:titles.length});
  await page.getByRole('button',{name:'发现更多',exact:true}).click();
@@ -23,7 +25,24 @@ try{
   assert.deepEqual(await page.locator('.work-grid .work-card h3').allTextContents(),titles);
   throw Error(await error.innerText());
  }
- const more=await page.locator('.work-grid .work-card h3').allTextContents();assert.deepEqual(more.slice(0,titles.length),titles);report.events.push({step:'real-search-ui-pagination',before:titles.length,after:more.length,titles});
+ const more=await page.locator('.work-grid .work-card h3').allTextContents();assert.deepEqual(more.slice(0,titles.length),titles);
+ const covers=await page.locator('.work-grid .work-card img').evaluateAll(images=>images.filter(img=>img.naturalWidth>0).length);
+ assert.ok(covers>0,'search results include covers');
+ report.events.push({step:'directory-ui-pagination',before:titles.length,after:more.length,covers,titles});
+ if(process.env.QA_DEEP_SEARCH){
+  while(await page.locator('.load-more .batch-remaining').count())await page.getByRole('button',{name:'发现更多',exact:true}).click();
+  const cards=page.locator('.work-grid .work-card h3');
+  const batch=await cards.allTextContents();
+  assert.deepEqual(batch.slice(0,more.length),more);
+  if(await page.locator('.load-more button').count()){
+   await page.locator('.load-more button').click();
+   await page.waitForFunction(n=>document.querySelectorAll('.work-grid .work-card').length>n||document.querySelector('.load-more [role=alert],.search-end'),batch.length,{timeout:60000});
+   assert.equal(await error.count(),0);
+   assert.ok(await cards.count()>batch.length,'the next network batch must add distinct works for this broad query');
+   assert.deepEqual((await cards.allTextContents()).slice(0,batch.length),batch);
+   report.events.push({step:'next-server-batch',before:batch.length,after:await cards.count(),notice:await page.locator('.search-end').allTextContents()});
+  }
+ }
  await page.locator('.work-grid .work-card').first().click();
  if(!process.env.QA_SEARCH_ONLY)await page.waitForFunction(()=>{const v=document.querySelector('video');return v&&!v.paused&&v.currentTime>.3&&v.webkitDecodedFrameCount>0&&v.webkitAudioDecodedByteCount>0},{},{timeout:120000});
  else await page.locator('.detail-heading h1').waitFor({timeout:60000});

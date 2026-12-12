@@ -36,6 +36,7 @@
   },
   "dependencies": {
     "electron-updater": "^6.8.9",
+    "openhongguo": "0.4.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "sm-crypto": "0.5.8"

@@ -1,4 +1,7 @@
 import {SearchBrowser} from './search-browser';
+import {createDirectorySearch} from './directory-search';
+import {coverResponse} from './cover';
+import type {SearchSource} from '../shared/types';
 import {SdkPlayback} from './sdk-playback';
 import {app,BrowserWindow,ipcMain,protocol,dialog,shell,Tray,Menu,nativeImage} from 'electron';import path from 'node:path';import {LibraryStore} from './library';import {MediaCache} from './media';import {CacheManager} from './cache-manager';import {Signer,Transport} from './transport';import {ContentProvider,ProviderError} from './provider';import {AppError} from './errors';import type {Result,Work,Progress,Board} from '../shared/types';
 import {trayIcon} from './tray-icon';
@@ -7,7 +10,7 @@ import {RecommendationService} from './recommendations';
 import {Diagnostics} from './diagnostics';import {writeFile} from 'node:fs/promises';import type {VideoQuality} from '../shared/types';
 import {autoUpdater} from 'electron-updater';import {UpdateService} from './updater';
 const temporaryMetadataErrors=new Set(['NETWORK','NETWORK_ERROR','SIGN_TIMEOUT','SIGN_RUNTIME','API_HTTP','API_EMPTY']);
-protocol.registerSchemesAsPrivileged([{scheme:'manju-media',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true,corsEnabled:true}}]);
+protocol.registerSchemesAsPrivileged([{scheme:'manju-media',privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true,corsEnabled:true}},{scheme:'manju-cover',privileges:{standard:true,secure:true}}]);
 app.setName('红果漫剧桌面版');if(process.env.HONGGUO_TEST_DATA)app.setPath('userData',process.env.HONGGUO_TEST_DATA);
 if(!app.requestSingleInstanceLock()){app.quit()}else{
  let window:BrowserWindow|null=null;let signer:Signer,sdk:SdkPlayback|undefined=undefined,media:MediaCache,library:LibraryStore,updates:UpdateService,cache:CacheManager;let quitting=false;let installing=false;let exiting=false;let tray:Tray|null=null;const diagnostics=new Diagnostics();const searchBrowser=new SearchBrowser();
@@ -25,9 +28,10 @@ if(!app.requestSingleInstanceLock()){app.quit()}else{
   startup('ELECTRON_READY');
   const profile=app.getPath('userData');
   const runtime=app.isPackaged?path.join(process.resourcesPath,'runtime-bundle'):path.join(app.getAppPath(),'runtime-bundle');
+  protocol.handle('manju-cover',request=>coverResponse(request,path.join(runtime,'ffmpeg.exe')));
   signer=new Signer(runtime,path.join(profile,'runtime-work'));
   sdk=new SdkPlayback(path.join(app.isPackaged?process.resourcesPath:app.getAppPath(),'sdk-playback','hongguo-sdk-playback.exe'),path.join(profile,'sdk-playback'));
-  const provider=new ContentProvider(new Transport(signer,profile,sdk),{searchPage:url=>searchBrowser.read(url),diagnostics});
+  const provider=new ContentProvider(new Transport(signer,profile,sdk),{searchPage:url=>searchBrowser.read(url),directory:createDirectorySearch(path.join(profile,'directory-search.json')),diagnostics});
   const recommendations=new RecommendationService(provider);
   library=new LibraryStore(profile);
   const libraryReady=library.init().then(()=>startup('LIBRARY_READY'));
@@ -68,7 +72,7 @@ if(!app.requestSingleInstanceLock()){app.quit()}else{
   handleCache('cache-directory',async()=>{if(!window)throw new AppError('CACHE_WINDOW','请先打开主窗口');const selection=await dialog.showOpenDialog(window,{title:'选择缓存存储位置（将建立专用 HongguoManjuCache 文件夹）',properties:['openDirectory','createDirectory']});if(selection.canceled||!selection.filePaths[0])return cache.snapshot();return cache.migrate(path.join(selection.filePaths[0],'HongguoManjuCache'))});
   handleCache('cache-open-directory',async()=>{const error=await shell.openPath(media.location);if(error)throw new AppError('CACHE_PATH','无法打开缓存文件夹');return true});handleCache('cache-close-to-tray',(enabled:boolean)=>cache.setCloseToTray(enabled));
   handle('catalog',(board:Board,offset=0,refresh=false)=>provider.catalog(board,offset,refresh));
-  handle('search',(query:string,offset=0)=>provider.search(query,offset));
+  handle('search',(query:string,offset=0,source:SearchSource='directory',refresh=false)=>provider.search(query,offset,source,refresh));
   handle('series',async(id:string,refresh=false)=>{
    try{
     const series=await provider.getSeries(id,refresh);

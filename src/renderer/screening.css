@@ -1,3 +1,9 @@
+.search-actions,.search-sources { display:flex; align-items:center; gap:12px; white-space:nowrap }
+.search-sources { padding:3px; border:1px solid var(--line); border-radius:11px; gap:2px }
+.search-sources button { font-size:13px; padding:8px 15px; border-radius:8px; color:var(--muted) }
+.search-sources button[aria-pressed=true] { background:var(--brand); color:var(--paper); font-weight:600 }
+.batch-remaining,.search-end { font-size:13px; color:var(--muted) }
+.search-end { text-align:center; margin:32px auto 0 }
 .surprise { display:inline-flex; align-items:center; gap:7px; color:inherit; font-size:13px; white-space:nowrap; padding:10px }
 .surprise:hover svg { transform:rotate(22deg) }
 .featured-label i { display:inline-block; vertical-align:middle; width:3px; height:3px; margin:0 9px; border-radius:50%; background:currentColor }

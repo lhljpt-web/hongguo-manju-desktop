@@ -57,7 +57,14 @@ export class RecommendationService {
   };
   // At most six candidate requests, sequential to avoid burdening the upstream API.
   const baseQuery=own.base.slice(0,30);
-  if(baseQuery){for(let page=0;page<3;page++){const result=await fetchPage(baseQuery,page*10);if(!result?.hasMore)break;}}
+  if(baseQuery){
+   let offset=0;
+   for(let page=0;page<3;page++){
+    const result=await fetchPage(baseQuery,offset);
+    if(!result?.hasMore||candidates.size>=40||result.nextOffset<=offset)break;
+    offset=result.nextOffset;
+   }
+  }
   const queries=[...new Set([...ownTopics,...ownCategories])].filter(x=>x!==baseQuery).slice(0,2);
   for(const query of queries)await fetchPage(query.slice(0,30));
   await fetchPage();

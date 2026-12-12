@@ -5,6 +5,16 @@ import type {Work,Series,Catalog} from '../src/shared/types';
 const work=(n:number,title:string,description='',categories?:string[]):Work=>({id:String(10000000+n),title,description,categories,cover:'',total:10});
 const current:Series={...work(1,'末世求生第二季'),episodes:[]};
 const catalog=(items:Work[],hasMore=false):Catalog=>({items,hasMore,nextOffset:10,label:'',source:''});
+test('recommendations use the supplied catalog cursor and stop once 40 title candidates are available',async()=>{
+ const offsets:number[]=[];
+ const service=new RecommendationService({getSeries:async()=>current,catalog:async()=>catalog([]),search:async(q,offset=0)=>{
+  if(q!=='末世求生')return catalog([]);
+  offsets.push(offset);
+  return {...catalog(Array.from({length:20},(_,i)=>work(i+offset+20,'末世求生')),true),nextOffset:offset+27};
+ }});
+ await service.get(current.id);
+ assert.deepEqual(offsets,[0,27]);
+});
 test('explicit exact-base seasons use Chinese numbers and next-first ordering, excluding prefix collisions',async()=>{
  const pool=[work(2,'末世求生第三季！'),work(3,'末世求生第十一部'),work(4,'末世求生第一季'),work(5,'末世求生外传第三季'),work(6,'末世求生'),current];
  const service=new RecommendationService({getSeries:async()=>current,search:async()=>catalog(pool),catalog:async()=>catalog(pool)});

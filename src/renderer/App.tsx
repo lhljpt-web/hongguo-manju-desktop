@@ -5,7 +5,7 @@ import type {SleepPlan} from './season-continuation';
 import {playbackDuration,completedResumeResource} from './progressive-resume';
 import {seekPosition,visiblePlaybackTime} from './seek-progress';
 import type {PlayerPreferences} from './player-preferences';
-import type {Recommendations as RecommendationData,VideoQuality} from '../shared/types';
+import type {Recommendations as RecommendationData,VideoQuality,SearchSource} from '../shared/types';
 import {readPlaybackRate,savePlaybackRate,PLAYBACK_RATES,readPlayerPreferences,savePlayerPreferences,qualityChoices} from './player-preferences';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, FocusEvent, FormEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
@@ -93,8 +93,9 @@ let progressWrites: Promise<void> = Promise.resolve();
 function Cover({ work, className = '' }: { work: Work; className?: string }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [work.cover]);
+  const src=/\.heic(?:\?|$)/i.test(work.cover)?work.cover.replace(/^https:/,'manju-cover:'):work.cover;
   return <div className={`cover ${className}`}>
-    {work.cover && !failed ? <img src={work.cover} alt={`${work.title}封面`} loading={className==='spotlight-art'?'eager':'lazy'} onError={() => setFailed(true)} /> : <div className="cover-placeholder"><Icon name="film" size={34} /><span>{work.title}</span></div>}
+    {src && !failed ? <img src={src} alt={`${work.title}封面`} loading={className==='spotlight-art'?'eager':'lazy'} onError={() => setFailed(true)} /> : <div className="cover-placeholder"><Icon name="film" size={34} /><span>{work.title}</span></div>}
   </div>;
 }
 function ErrorState({ message, onRetry, compact = false }: { message: string; onRetry: () => void; compact?: boolean }) {
@@ -129,6 +130,9 @@ export default function App() {
   const [query, setQuery] = useState('');
   const searchInput=useRef<HTMLInputElement>(null);
   const [searchTerm, setSearchTerm] = useState('');
+  const [searchSource,setSearchSource]=useState<SearchSource>('directory');
+  const [shown,setShown]=useState(10);
+  const [repeated,setRepeated]=useState(false);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [loading, setLoading] = useState(true);
   const [slowCatalog, setSlowCatalog] = useState(false);
@@ -247,25 +251,37 @@ export default function App() {
     else { setLoading(true); setCatalogError(''); setMoreError(''); setMoreLoading(false); setHeroIndex(0); }
     const offset = append ? catalog?.nextOffset || 0 : 0;
     try {
-      const value = await call(() => view === 'search' ? window.desktop.search(searchTerm, offset) : window.desktop.catalog(board, offset, refresh));
+      const value = await call(() => view === 'search' ? window.desktop.search(searchTerm, offset, searchSource, refresh) : window.desktop.catalog(board, offset, refresh));
       if (token !== requestId.current) return;
       if (view === 'discover' && !append) saveCatalogPreview(board, value);
-      setCatalog(previous => append && previous ? { ...value, items: [...previous.items, ...value.items.filter(item => !previous.items.some(old => old.id === item.id))] } : value);
+      if(append&&catalog){
+        const seen=new Set(catalog.items.map(item=>item.id));
+        const additions=value.items.filter(item=>!seen.has(item.id));
+        const stalled=view==='search'&&additions.length===0;
+        setRepeated(stalled);
+        setShown(catalog.items.length+10);
+        setCatalog({...value,hasMore:!stalled&&value.hasMore,items:[...catalog.items,...additions]});
+      }else{
+        setRepeated(false);
+        setShown(10);
+        setCatalog(value);
+      }
     } catch (error) {
       if (token !== requestId.current) return;
       if (append) setMoreError(errorMessage(error)); else setCatalogError(errorMessage(error));
     } finally {
       if (token === requestId.current) { setLoading(false); setMoreLoading(false); }
     }
-  }, [view, board, searchTerm, catalog?.nextOffset]);
+  }, [view, board, searchTerm, searchSource, catalog]);
   useEffect(() => {
     setCatalog(view === 'discover' ? readCatalogPreview(board) : null);
+    setRepeated(false);
     scrollArea.current?.scrollTo({ top: 0 });
     if (view === 'discover' || view === 'search') void loadCatalog();
     return () => { requestId.current++; };
     // A nextOffset update must not reload the first page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view, board, searchTerm]);
+  }, [view, board, searchTerm, searchSource]);
   useEffect(() => {
     setSlowCatalog(false);
     if (!loading || catalog) return;
@@ -364,7 +380,8 @@ export default function App() {
     window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler);
   }, [importOpen, importing]);
   const heading = view === 'favorites' ? '我的收藏' : view === 'history' ? '继续你的故事' : `“${searchTerm}”的搜索结果`;
-  const subheading = view === 'favorites' ? '喜欢的故事，都在这里。' : view === 'history' ? '从上次停下的地方，继续看。' : catalog?.items.length?`已显示 ${catalog.items.length} 部作品`:'按剧名搜索';
+  const remaining=view==='search'&&catalog?Math.max(0,catalog.items.length-shown):0;
+  const subheading = view === 'favorites' ? '喜欢的故事，都在这里。' : view === 'history' ? '从上次停下的地方，继续看。' : catalog?.items.length?`已显示 ${catalog.items.length-remaining} 部作品`:'按剧名搜索';
   const choices=view==='discover'?catalog?.items??[]:[];
   const featuredWorks=choices.slice(0,3);
   const spotlight=choices[heroIndex]??choices[0];
@@ -374,7 +391,7 @@ export default function App() {
     setHeroIndex(choices.indexOf(pool[Math.floor(Math.random()*pool.length)]));
   }
   const spotlightFavorite = spotlight && library.favorites.some(item => item.id === spotlight.id);
-  const list = view === 'favorites' ? library.favorites : view === 'history' ? library.history.map(item => item.work) : catalog?.items || [];
+  const list = view === 'favorites' ? library.favorites : view === 'history' ? library.history.map(item => item.work) : remaining ? catalog!.items.slice(0,shown) : catalog?.items || [];
   const cacheRunning = cacheVisible ? !!cache?.tasks.some(task => !task.paused && task.state.status !== 'complete') : cacheActive;
   return <div className="app-shell">
     {uiTheme === 'neon' && <aside className="theme-rail" aria-label="主要导航">
@@ -427,7 +444,13 @@ export default function App() {
         </div>}
         {!activeId && (view === 'queue' ? <PlaybackQueue entries={queue} onChange={changeQueue} onPlay={playQueued}/>
           : view==='cache'?<CacheCenter state={cache} error={cacheError} onRefresh={()=>void refreshCache()} onOpen={id => openVisit({id})} favorites={library.favorites}/>:<div className={`catalog-page ${view === 'discover' ? 'discover-page' : ''}`}>
-          {view !== 'discover' && <div className="page-heading"><div><h1>{heading}</h1><p>{subheading}</p></div>{view === 'search' && <button className="refresh-button" onClick={() => void loadCatalog()} disabled={loading}><Icon name="refresh" size={17} />刷新</button>}</div>}
+          {view !== 'discover' && <div className="page-heading"><div><h1>{heading}</h1><p>{subheading}</p></div>{view === 'search' && <div className="search-actions">
+            <div className="search-sources" role="group" aria-label="搜索来源">
+              <button aria-pressed={searchSource==='directory'} onClick={()=>setSearchSource('directory')}>剧集目录</button>
+              <button aria-pressed={searchSource==='web'} onClick={()=>setSearchSource('web')}>官网搜索</button>
+            </div>
+            <button className="refresh-button" onClick={() => void loadCatalog(false,true)} disabled={loading||moreLoading}><Icon name="refresh" size={17} />刷新</button>
+          </div>}</div>}
           {spotlight && <section className="spotlight" aria-label="作品推荐">
             <Cover work={spotlight} className="spotlight-art" />
             <div className="spotlight-copy"><span className="featured-label">{board==='hot'?'人气热播':board==='new'?'新剧首映':'今日精选'}<i/> {spotlight.total?`全${spotlight.total}集`:'漫剧'}</span><h2>{spotlight.title}</h2>{spotlight.categories?.length?<div className="spotlight-meta">{spotlight.categories.join(' · ')}</div>:null}<p>{spotlight.description || '打开这个故事，精彩即将开始。'}</p><div className="spotlight-actions"><button className="primary-button" aria-label="立即观看" onClick={() => openVisit({id:spotlight.id})}><Icon name="play" size={18} />立即观看</button><button className={`secondary-button ${spotlightFavorite ? 'is-favorite' : ''}`} disabled={favoriteBusy} onClick={() => void toggleFavorite(spotlight)}><Icon name="heart" size={17} />{spotlightFavorite ? '已收藏' : '收藏'}</button>
@@ -444,7 +467,12 @@ export default function App() {
           </p>}
           {(view === 'discover' || view === 'search') && loading && !catalog ? <div className="skeleton-grid" aria-label="正在加载漫剧" aria-busy="true">{Array.from({ length: 10 }, (_, index) => <div className="skeleton-card" key={index}><div /><i /><span /></div>)}</div> : catalogError && !catalog && (view === 'discover' || view === 'search') ? <ErrorState message={catalogError} onRetry={() => void loadCatalog(false, true)} /> : (view === 'favorites' || view === 'history') && libraryLoading ? <div className="center-loading"><span className="spinner" /><p>正在整理你的漫剧…</p></div> : libraryError && (view === 'favorites' || view === 'history') ? <ErrorState message={libraryError} onRetry={() => void loadLibrary()} /> : <>
             {list.length > 0 ? <>{(view === 'favorites'||view === 'history') && <div className="section-heading"><h2>{view === 'favorites' ? '已收藏的漫剧' : '最近观看'}</h2><span>{list.length}部漫剧</span></div>}<div className="work-grid">{list.map(work => <WorkCard key={work.id} work={work} progress={library.history.find(item => item.seriesId === work.id)} onOpen={() => openVisit({id:work.id})} />)}</div></> : <EmptyState icon={view === 'favorites' ? 'heart' : view === 'history' ? 'clock' : 'search'} title={view === 'favorites' ? '收藏你的第一部漫剧' : view === 'history' ? '故事还没开始' : view === 'search' ? '没有找到相关漫剧' : '暂时没有推荐内容'} description={view === 'favorites' ? '在作品页面点击收藏，或导入一条分享内容。' : view === 'history' ? '看过的漫剧会出现在这里，随时接着看。' : view === 'search' ? '换一个剧名或关键词，再试试。' : '点击刷新，再来看看。'} action={view === 'favorites' || view === 'history' ? <button className="primary-button" onClick={() => navigate('discover')}>去发现<Icon name="arrow" size={16} /></button> : undefined} />}
-            {(view === 'discover' || view === 'search') && catalog?.hasMore && <div className="load-more">{moreError && <p role="alert">{moreError}</p>}<button className="secondary-button" disabled={loading || moreLoading} onClick={() => void loadCatalog(true)}>{moreLoading ? <><span className="spinner small" />正在加载…</> : moreError ? '重新加载' : '发现更多'}{!moreLoading && <Icon name="arrow" size={16} />}</button></div>}
+            {(view === 'discover' || view === 'search') && (catalog?.hasMore||remaining>0) && <div className="load-more">
+              {remaining>0&&<span className="batch-remaining">本批还有 {remaining} 部</span>}
+              {moreError && <p role="alert">{moreError}</p>}
+              <button className="secondary-button" disabled={loading || moreLoading} onClick={() => remaining ? setShown(shown+10) : void loadCatalog(true)}>{moreLoading ? <><span className="spinner small" />正在加载…</> : moreError ? '重新加载' : '发现更多'}{!moreLoading && <Icon name="arrow" size={16} />}</button>
+            </div>}
+            {view==='search'&&repeated&&<p role="status" className="search-end">这一批没有新增作品。可切换搜索来源，或换个关键词试试。</p>}
           </>}
           <footer className="page-footer"><span>好故事，值得慢慢看</span><span>自动检查更新 · 顶部「更新」查看</span></footer>
           </div>
